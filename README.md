@@ -1,0 +1,137 @@
+# mairflow-mcp
+
+面向 **Apache Airflow 3.x** 的 [MCP](https://modelcontextprotocol.io) 服务器，让 Claude 等 AI 助手可以通过 Airflow REST API v2 查看 DAG、触发运行、排查失败任务、读取日志。
+
+- 接口按 Airflow **3.3.1** 的 OpenAPI 规范实现（`/api/v2`，JWT 认证）
+- 基于 MCP Python SDK 2.x（`MCPServer`）
+- 日志按 Airflow UI 的方式渲染，结构化日志中的异常堆栈（`error_detail`）会还原成标准的 Python traceback
+- 支持只读模式，写操作（触发、暂停、清除重跑）可以整体关闭
+
+> 不支持 Airflow 2.x（`/api/v1`、Basic Auth）。
+
+## 工具列表
+
+| 工具 | 类型 | 说明 |
+| --- | --- | --- |
+| `get_health` | 只读 | Airflow 版本，以及元数据库、scheduler、triggerer、dag processor 的健康状态 |
+| `list_dags` | 只读 | 列出 DAG，可按 dag_id 模糊匹配、标签、是否暂停、最近一次运行状态过滤 |
+| `get_dag` | 只读 | 单个 DAG 的详细信息（调度、参数、负责人、文件位置、文档等） |
+| `list_dag_runs` | 只读 | 列出 DAG 运行记录，默认按最新排序；`dag_id` 传 `~` 可查看所有 DAG 的运行 |
+| `get_dag_run` | 只读 | 单次运行的详情（conf、数据区间、DAG 版本等） |
+| `list_task_instances` | 只读 | 某次运行中各任务的状态、重试次数、耗时、算子 |
+| `get_task_logs` | 只读 | 任务日志（默认最近一次尝试，返回末尾 N 行） |
+| `list_import_errors` | 只读 | 解析失败的 DAG 文件及其堆栈（排查"DAG 不见了"） |
+| `trigger_dag_run` | 写 | 触发一次新的 DAG 运行，可传 `conf` |
+| `pause_dag` / `unpause_dag` | 写 | 暂停 / 恢复 DAG |
+| `clear_task_instances` | 写 | 清除任务实例让 scheduler 重跑（即 UI 里的 Clear）。**默认 dry run**，只返回会被清除的任务 |
+
+## 安装与运行
+
+需要 Python ≥ 3.10，推荐使用 [uv](https://docs.astral.sh/uv/)。
+
+直接从 GitHub 运行（无需 clone）：
+
+```bash
+AIRFLOW_BASE_URL=http://localhost:8080 \
+AIRFLOW_USERNAME=admin \
+AIRFLOW_PASSWORD=admin \
+uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp
+```
+
+或者本地开发：
+
+```bash
+git clone https://github.com/xibbbbb22-max/mairflow-mcp.git
+cd mairflow-mcp
+uv sync
+uv run mairflow-mcp --help
+```
+
+默认使用 stdio 传输。如需以 HTTP 服务方式运行（Streamable HTTP，地址为 `http://<host>:<port>/mcp`）：
+
+```bash
+uv run mairflow-mcp --transport streamable-http --host 127.0.0.1 --port 8000
+```
+
+## 配置
+
+全部通过环境变量配置：
+
+| 变量 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `AIRFLOW_BASE_URL` | 是 | | Airflow API server 地址，如 `http://localhost:8080`（末尾带 `/api/v2` 也可以） |
+| `AIRFLOW_USERNAME` | 否 | | 用户名，与密码一起用于 `POST /auth/token` 换取 JWT |
+| `AIRFLOW_PASSWORD` | 否 | | 密码 |
+| `AIRFLOW_TOKEN` | 否 | | 直接使用已有的 JWT（不配置用户名密码时，过期后无法自动续期） |
+| `AIRFLOW_VERIFY_SSL` | 否 | `true` | 是否校验 HTTPS 证书 |
+| `AIRFLOW_TIMEOUT` | 否 | `30` | 请求超时（秒） |
+| `MAIRFLOW_READ_ONLY` | 否 | `false` | 设为 `true` 时只注册只读工具 |
+
+### 认证说明
+
+Airflow 3 的公共 API 使用 JWT：本服务用用户名密码调用 `POST /auth/token` 获取 token，并以 `Authorization: Bearer <token>` 访问 `/api/v2`。token 过期（返回 401）时会自动重新登录并重试一次。Simple auth manager 和 FAB auth manager 都提供 `/auth/token`。
+
+如果三者都不配置，会尝试 `GET /auth/token`，这只在 Airflow 开启 `simple_auth_manager_all_admins = True`（本地开发）时可用。
+
+建议为 MCP 单独创建一个账号，并按需授予最小权限；只想让 AI 查看时，开启 `MAIRFLOW_READ_ONLY=true`。
+
+## 接入 MCP 客户端
+
+### Claude Code
+
+```bash
+claude mcp add airflow \
+  --env AIRFLOW_BASE_URL=http://localhost:8080 \
+  --env AIRFLOW_USERNAME=admin \
+  --env AIRFLOW_PASSWORD=admin \
+  -- uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp
+```
+
+### Claude Desktop 及其他使用 JSON 配置的客户端
+
+```json
+{
+  "mcpServers": {
+    "airflow": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/xibbbbb22-max/mairflow-mcp", "mairflow-mcp"],
+      "env": {
+        "AIRFLOW_BASE_URL": "http://localhost:8080",
+        "AIRFLOW_USERNAME": "admin",
+        "AIRFLOW_PASSWORD": "admin",
+        "MAIRFLOW_READ_ONLY": "false"
+      }
+    }
+  }
+}
+```
+
+## 使用示例
+
+可以直接用自然语言提问，例如：
+
+- "列出所有带 `prod` 标签、最近一次运行失败的 DAG"
+- "`etl_daily` 昨天那次运行为什么失败？把出错任务的日志贴出来"
+- "为什么我的 `sales_report` DAG 在列表里看不到？"（会用到 `list_import_errors`）
+- "把 `etl_daily` 最近一次失败运行里失败的任务重跑一下"（先 dry run 列出会被清除的任务，确认后再执行）
+
+## 开发
+
+```bash
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+```
+
+测试通过 `httpx.MockTransport` 模拟 Airflow API，并用 MCP SDK 的进程内 `Client` 调用工具，不需要真实的 Airflow 环境。
+
+项目结构：
+
+```
+src/mairflow_mcp/
+├── __main__.py     # 命令行入口（stdio / streamable-http）
+├── config.py       # 环境变量配置
+├── client.py       # Airflow REST API v2 异步客户端（JWT 获取与自动续期）
+├── formatting.py   # 精简 API 返回、渲染结构化日志
+└── server.py       # MCP 工具定义
+```
