@@ -39,9 +39,30 @@ async def test_static_token_without_credentials_is_not_refreshed(
     fake_airflow.add("GET", "/api/v2/version", {"version": "3.3.1"})
     client = make_client(username=None, password=None, token="expired")
 
-    with pytest.raises(AirflowAPIError, match="HTTP 401: Not authenticated"):
+    with pytest.raises(AirflowAuthError, match="rejected AIRFLOW_TOKEN .*may have expired"):
         await client.get_version()
     assert fake_airflow.issued_tokens == 0
+
+
+async def test_static_token_is_used_without_login(fake_airflow: FakeAirflow, make_client) -> None:
+    fake_airflow.add("GET", "/api/v2/version", {"version": "3.3.1"})
+    fake_airflow.valid_tokens.add("my-jwt")
+    client = make_client(username=None, password=None, token="my-jwt")
+
+    assert (await client.get_version())["version"] == "3.3.1"
+    assert fake_airflow.issued_tokens == 0
+    assert fake_airflow.api_requests()[-1].headers["Authorization"] == "Bearer my-jwt"
+
+
+async def test_expired_static_token_is_renewed_with_credentials(
+    fake_airflow: FakeAirflow, make_client
+) -> None:
+    fake_airflow.add("GET", "/api/v2/version", {"version": "3.3.1"})
+    client = make_client(token="expired")
+
+    await client.get_version()
+    assert fake_airflow.issued_tokens == 1
+    assert fake_airflow.api_requests()[-1].headers["Authorization"] == "Bearer token-1"
 
 
 async def test_bad_credentials_give_clear_error(make_client) -> None:

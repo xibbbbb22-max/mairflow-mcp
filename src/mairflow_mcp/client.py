@@ -172,7 +172,13 @@ class AirflowClient:
         token = self._token or await self._refresh_token(None)
         response = await self._send(method, path, token, params, json)
 
-        if response.status_code == 401 and self._can_login:
+        if response.status_code == 401:
+            if not self._can_login:
+                raise AirflowAuthError(
+                    f"Airflow rejected AIRFLOW_TOKEN (HTTP 401: {_error_detail(response)}). "
+                    "The token may have expired (Airflow issues 24h tokens by default): generate a new one, "
+                    "or set AIRFLOW_USERNAME and AIRFLOW_PASSWORD so tokens are renewed automatically"
+                )
             token = await self._refresh_token(token)
             response = await self._send(method, path, token, params, json)
 

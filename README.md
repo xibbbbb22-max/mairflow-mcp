@@ -73,6 +73,30 @@ Airflow 3 的公共 API 使用 JWT：本服务用用户名密码调用 `POST /au
 
 如果三者都不配置，会尝试 `GET /auth/token`，这只在 Airflow 开启 `simple_auth_manager_all_admins = True`（本地开发）时可用。
 
+### 使用令牌（token）登录
+
+不想在配置里放密码，或者 Airflow 用 SSO 登录、账号密码换不到 token 时，可以直接提供 token：
+
+```bash
+claude mcp add airflow \
+  --env AIRFLOW_BASE_URL=https://airflow.example.com \
+  --env AIRFLOW_TOKEN=<你的 token> \
+  -- uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp
+```
+
+token 会以 `Authorization: Bearer <token>` 发送，所以任何 Airflow API 认可的 Bearer token 都可以用。
+
+获取 token 的一种方式：
+
+```bash
+curl -X POST https://airflow.example.com/auth/token \
+  -H 'Content-Type: application/json' \
+  -d '{"username": "admin", "password": "admin"}'
+# 返回 {"access_token": "..."}
+```
+
+注意：Airflow 签发的 token 默认 24 小时后过期（`[api_auth] jwt_expiration_time`）。只配置 `AIRFLOW_TOKEN` 时，过期后工具会提示 token 已被拒绝，需要换新 token；如果同时配置了 `AIRFLOW_USERNAME` / `AIRFLOW_PASSWORD`，会先使用 `AIRFLOW_TOKEN`，过期后自动用账号密码续期。
+
 建议为 MCP 单独创建一个账号，并按需授予最小权限；只想让 AI 查看时，开启 `MAIRFLOW_READ_ONLY=true`。
 
 ## 接入 MCP 客户端
