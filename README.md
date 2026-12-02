@@ -49,11 +49,7 @@ uv sync
 uv run mairflow-mcp --help
 ```
 
-默认使用 stdio 传输。如需以 HTTP 服务方式运行（Streamable HTTP，地址为 `http://<host>:<port>/mcp`）：
-
-```bash
-uv run mairflow-mcp --transport streamable-http --host 127.0.0.1 --port 8000
-```
+默认使用 stdio 传输，由 MCP 客户端在本机启动。要部署成团队共用的远程服务，见下文[远程部署](#远程部署http-模式)。
 
 ## 配置
 
@@ -68,6 +64,8 @@ uv run mairflow-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 | `AIRFLOW_VERIFY_SSL` | 否 | `true` | 是否校验 HTTPS 证书 |
 | `AIRFLOW_TIMEOUT` | 否 | `30` | 请求超时（秒） |
 | `MAIRFLOW_READ_ONLY` | 否 | `false` | 设为 `true` 时只注册只读工具 |
+| `MAIRFLOW_MCP_TOKEN` | HTTP 模式必填 | | 客户端连接 HTTP 服务用的令牌，可用逗号分隔多个 |
+| `MAIRFLOW_ALLOWED_HOSTS` | 否 | | 通过反向代理访问时使用的域名，逗号分隔（同 `--allowed-host`） |
 
 ### 认证说明
 
@@ -132,6 +130,118 @@ claude mcp add airflow \
 }
 ```
 
+## 远程部署（HTTP 模式）
+
+以 Streamable HTTP 方式运行后，客户端通过网址连接（`http://<域名>/mcp`），不需要在本机安装任何东西。下面以域名 `mai-airflow.in.taou.com` 转发到 `10.30.0.23:8080` 为例。
+
+### 1. 在服务器上启动
+
+服务器需要装好 [uv](https://docs.astral.sh/uv/)，并且能访问 Airflow。
+
+```bash
+export AIRFLOW_BASE_URL=http://<airflow地址>:8080
+export AIRFLOW_USERNAME=<airflow账号>
+export AIRFLOW_PASSWORD=<airflow密码>
+export MAIRFLOW_MCP_TOKEN=$(openssl rand -hex 32)   # 客户端连接用的令牌，记下来
+echo $MAIRFLOW_MCP_TOKEN
+
+uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0 mairflow-mcp \
+  --transport streamable-http --host 0.0.0.0 --port 8080
+```
+
+- MCP 地址：`http://mai-airflow.in.taou.com/mcp`；健康检查：`http://mai-airflow.in.taou.com/healthz`（无需令牌，可给负载均衡用）
+- 所有 MCP 请求都必须带 `Authorization: Bearer <令牌>`，否则返回 401。不设置 `MAIRFLOW_MCP_TOKEN` 时服务拒绝启动（确实不需要认证时可加 `--no-auth`）
+- `MAIRFLOW_MCP_TOKEN` 可以用逗号分隔多个令牌，比如每人一个；删掉某个令牌并重启服务即可撤销
+- 地址里的 `@v0.3.0` 固定了版本，升级时改成新的版本号再重启
+
+如果前面的 nginx 等反向代理和服务在**同一台机器**上，服务改为只监听本机，并放行域名（否则请求会因 Host 头不符被拒绝，返回 421）：
+
+```bash
+uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0 mairflow-mcp \
+  --transport streamable-http --host 127.0.0.1 --port 8080 --allowed-host mai-airflow.in.taou.com
+```
+
+nginx 转发时建议关闭缓冲并延长超时，MCP 会用流式响应：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+}
+```
+
+### 2. 用 systemd 常驻运行（示例）
+
+把环境变量写进 `/etc/mairflow-mcp.env`（权限设为 600）：
+
+```bash
+AIRFLOW_BASE_URL=http://<airflow地址>:8080
+AIRFLOW_USERNAME=<airflow账号>
+AIRFLOW_PASSWORD=<airflow密码>
+MAIRFLOW_MCP_TOKEN=<令牌>
+```
+
+`/etc/systemd/system/mairflow-mcp.service`（`uvx` 路径用 `which uvx` 查看）：
+
+```ini
+[Unit]
+Description=mairflow-mcp
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/mairflow-mcp.env
+ExecStart=/usr/local/bin/uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0 mairflow-mcp --transport streamable-http --host 0.0.0.0 --port 8080
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now mairflow-mcp
+```
+
+### 3. 客户端连接
+
+**Codex**：先在环境变量里放好令牌，再添加服务器：
+
+```bash
+export MAI_AIRFLOW_MCP_TOKEN=<令牌>
+codex mcp add mai-airflow --url http://mai-airflow.in.taou.com/mcp --bearer-token-env-var MAI_AIRFLOW_MCP_TOKEN
+```
+
+等价的 `~/.codex/config.toml` 配置：
+
+```toml
+[mcp_servers.mai-airflow]
+url = "http://mai-airflow.in.taou.com/mcp"
+bearer_token_env_var = "MAI_AIRFLOW_MCP_TOKEN"
+```
+
+如果 Codex 桌面版读不到这个环境变量，可以把请求头直接写进配置（令牌会以明文保存在配置文件里）：
+
+```toml
+[mcp_servers.mai-airflow]
+url = "http://mai-airflow.in.taou.com/mcp"
+http_headers = { Authorization = "Bearer <令牌>" }
+```
+
+**Claude Code**：
+
+```bash
+claude mcp add --transport http mai-airflow http://mai-airflow.in.taou.com/mcp \
+  --header "Authorization: Bearer <令牌>"
+```
+
+### 注意事项
+
+- 所有使用者共用服务器上配置的那个 Airflow 账号，Airflow 审计日志里看到的都是这个账号。只想让大家查看时，在服务端加 `MAIRFLOW_READ_ONLY=true`
+- 令牌在 HTTP 明文中传输。只在内网使用问题不大；如果网关支持 HTTPS，建议改用 `https://` 地址
+
 ## 使用示例
 
 可以直接用自然语言提问，例如：
@@ -159,6 +269,7 @@ src/mairflow_mcp/
 ├── __main__.py     # 命令行入口（stdio / streamable-http）
 ├── config.py       # 环境变量配置
 ├── client.py       # Airflow REST API v2 异步客户端（JWT 获取与自动续期）
-├── formatting.py   # 精简 API 返回、渲染结构化日志
+├── formatting.py   # 精简 API 返回、渲染结构化日志、运行概览
+├── http.py         # HTTP 模式：令牌鉴权、Host 校验、/healthz
 └── server.py       # MCP 工具定义
 ```
