@@ -113,3 +113,54 @@ async def test_connection_errors_are_wrapped() -> None:
     with pytest.raises(AirflowConnectionError, match="Cannot reach Airflow at http://airflow.test"):
         await client.get_version()
     await client.aclose()
+
+
+async def test_paginate_follows_the_server_page_cap(fake_airflow: FakeAirflow, make_client) -> None:
+    fake_airflow.add_collection("/api/v2/dags", "dags", [{"dag_id": f"d{i:03}"} for i in range(250)])
+    client = make_client()
+
+    page = await client.list_dags(limit=1000)
+
+    assert [d["dag_id"] for d in page.items] == [f"d{i:03}" for i in range(250)]
+    assert page.total_entries == 250
+    sent = sorted(
+        (int(r.url.params["offset"]), int(r.url.params["limit"])) for r in fake_airflow.api_requests()
+    )
+    assert sent == [(0, 1000), (100, 100), (200, 50)]
+
+
+async def test_paginate_window(fake_airflow: FakeAirflow, make_client) -> None:
+    fake_airflow.add_collection("/api/v2/dags", "dags", [{"dag_id": f"d{i:03}"} for i in range(250)])
+    client = make_client()
+
+    page = await client.list_dags(limit=60, offset=150)
+
+    assert [d["dag_id"] for d in page.items] == [f"d{i:03}" for i in range(150, 210)]
+
+
+async def test_paginate_without_total_walks_until_short_page(fake_airflow: FakeAirflow, make_client) -> None:
+    items = [{"dag_id": f"d{i}"} for i in range(130)]
+
+    def no_total(request: httpx.Request) -> httpx.Response:
+        limit = min(int(request.url.params["limit"]), 100)
+        offset = int(request.url.params["offset"])
+        return httpx.Response(200, json={"dags": items[offset : offset + limit], "total_entries": None})
+
+    fake_airflow.routes[("GET", "/api/v2/dags")] = no_total
+    client = make_client()
+
+    page = await client.list_dags(limit=500)
+    assert len(page.items) == 130
+
+
+async def test_paginate_propagates_page_errors(fake_airflow: FakeAirflow, make_client) -> None:
+    def flaky(request: httpx.Request) -> httpx.Response:
+        if request.url.params["offset"] == "100":
+            return httpx.Response(500, json={"detail": "database is locked"})
+        return httpx.Response(200, json={"dags": [{"dag_id": "x"}] * 100, "total_entries": 300})
+
+    fake_airflow.routes[("GET", "/api/v2/dags")] = flaky
+    client = make_client()
+
+    with pytest.raises(AirflowAPIError, match="HTTP 500: database is locked"):
+        await client.list_dags(limit=300)

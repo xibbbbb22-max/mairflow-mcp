@@ -43,6 +43,18 @@ class FakeAirflow:
     def add(self, method: str, path: str, payload: Any = None, status: int = 200) -> None:
         self.routes[(method, path)] = lambda _request: httpx.Response(status, json=payload)
 
+    def add_collection(self, path: str, key: str, items: list[Any], page_cap: int = 100) -> None:
+        """GET route honouring limit/offset and capping pages like [api] maximum_page_limit."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            limit = min(int(request.url.params.get("limit", 50)), page_cap)
+            offset = int(request.url.params.get("offset", 0))
+            return httpx.Response(
+                200, json={key: items[offset : offset + limit], "total_entries": len(items)}
+            )
+
+        self.routes[("GET", path)] = handler
+
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.raw_path.decode().split("?", 1)[0]

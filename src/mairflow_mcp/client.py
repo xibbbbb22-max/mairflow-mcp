@@ -7,6 +7,7 @@ expires the client logs in again once and retries the request.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
@@ -19,6 +20,8 @@ from .config import AirflowConfig
 
 API_PREFIX = "/api/v2"
 _MAX_DETAIL_CHARS = 2000
+# Pages fetched in parallel when a listing spans several pages.
+_PAGE_CONCURRENCY = 4
 
 
 class AirflowError(ToolError):
@@ -42,6 +45,12 @@ class AirflowAPIError(AirflowError):
         self.path = path
         self.detail = detail
         super().__init__(f"Airflow API {method} {path} failed with HTTP {status_code}: {detail}")
+
+
+@dataclass
+class Page:
+    items: list[dict[str, Any]]
+    total_entries: int | None
 
 
 def _seg(value: object) -> str:
@@ -188,6 +197,75 @@ class AirflowClient:
             return None
         return response.json()
 
+    async def paginate(
+        self,
+        path: str,
+        key: str,
+        *,
+        limit: int,
+        offset: int = 0,
+        params: dict[str, Any] | None = None,
+    ) -> Page:
+        """Fetch up to ``limit`` items of a collection starting at ``offset``.
+
+        Airflow silently caps every page at ``[api] maximum_page_limit`` (100 by default), so
+        the first response tells us the effective page size; remaining pages are fetched in
+        parallel. Callers should pass a stable ``order_by`` so pages do not overlap.
+        """
+        base = dict(params or {})
+        first = await self.request("GET", path, params={**base, "limit": limit, "offset": offset})
+        items: list[dict[str, Any]] = list(first.get(key) or [])
+        total = first.get("total_entries")
+        page_size = len(items)
+        if page_size == 0 or page_size >= limit:
+            return Page(items[:limit], total)
+
+        end = offset + limit
+        if total is not None:
+            end = min(end, total)
+            starts = list(range(offset + page_size, end, page_size))
+            pages: dict[int, list[dict[str, Any]]] = {}
+            errors: list[AirflowError] = []
+            limiter = anyio.Semaphore(_PAGE_CONCURRENCY)
+
+            async def fetch(start: int) -> None:
+                async with limiter:
+                    try:
+                        data = await self.request(
+                            "GET",
+                            path,
+                            params={**base, "limit": min(page_size, end - start), "offset": start},
+                        )
+                    except AirflowError as exc:
+                        errors.append(exc)
+                        return
+                    pages[start] = list(data.get(key) or [])
+
+            async with anyio.create_task_group() as group:
+                for start in starts:
+                    group.start_soon(fetch, start)
+            if errors:
+                raise errors[0]
+            for start in starts:
+                items.extend(pages[start])
+        else:
+            # No total available: walk pages until a short one.
+            while len(items) < limit:
+                data = await self.request(
+                    "GET",
+                    path,
+                    params={
+                        **base,
+                        "limit": min(page_size, limit - len(items)),
+                        "offset": offset + len(items),
+                    },
+                )
+                batch = list(data.get(key) or [])
+                items.extend(batch)
+                if len(batch) < page_size:
+                    break
+        return Page(items[:limit], total)
+
     # ----------------------------------------------------------- endpoints
 
     async def get_version(self) -> dict[str, Any]:
@@ -196,8 +274,8 @@ class AirflowClient:
     async def get_health(self) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/monitor/health")
 
-    async def list_dags(self, **params: Any) -> dict[str, Any]:
-        return await self.request("GET", f"{API_PREFIX}/dags", params=params)
+    async def list_dags(self, *, limit: int, offset: int = 0, **params: Any) -> Page:
+        return await self.paginate(f"{API_PREFIX}/dags", "dags", limit=limit, offset=offset, params=params)
 
     async def get_dag_details(self, dag_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/dags/{_seg(dag_id)}/details")
@@ -210,8 +288,10 @@ class AirflowClient:
             json={"is_paused": is_paused},
         )
 
-    async def list_dag_runs(self, dag_id: str, **params: Any) -> dict[str, Any]:
-        return await self.request("GET", f"{API_PREFIX}/dags/{_seg(dag_id)}/dagRuns", params=params)
+    async def list_dag_runs(self, dag_id: str, *, limit: int, offset: int = 0, **params: Any) -> Page:
+        return await self.paginate(
+            f"{API_PREFIX}/dags/{_seg(dag_id)}/dagRuns", "dag_runs", limit=limit, offset=offset, params=params
+        )
 
     async def get_dag_run(self, dag_id: str, dag_run_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/dags/{_seg(dag_id)}/dagRuns/{_seg(dag_run_id)}")
@@ -219,10 +299,14 @@ class AirflowClient:
     async def trigger_dag_run(self, dag_id: str, body: dict[str, Any]) -> dict[str, Any]:
         return await self.request("POST", f"{API_PREFIX}/dags/{_seg(dag_id)}/dagRuns", json=body)
 
-    async def list_task_instances(self, dag_id: str, dag_run_id: str, **params: Any) -> dict[str, Any]:
-        return await self.request(
-            "GET",
+    async def list_task_instances(
+        self, dag_id: str, dag_run_id: str, *, limit: int, offset: int = 0, **params: Any
+    ) -> Page:
+        return await self.paginate(
             f"{API_PREFIX}/dags/{_seg(dag_id)}/dagRuns/{_seg(dag_run_id)}/taskInstances",
+            "task_instances",
+            limit=limit,
+            offset=offset,
             params=params,
         )
 

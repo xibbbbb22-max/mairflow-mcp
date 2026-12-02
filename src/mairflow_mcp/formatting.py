@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Iterable
+from datetime import datetime, timezone
 from typing import Any
 
 DAG_FIELDS = (
@@ -82,6 +84,124 @@ def compact_task_instance(ti: dict[str, Any]) -> dict[str, Any]:
     if "state" not in out:
         out["state"] = None  # "no status" is meaningful, keep it explicit
     return out
+
+
+# Display order for task-instance states; None ("no status") means not scheduled yet.
+STATE_ORDER = (
+    "running",
+    "queued",
+    "scheduled",
+    "deferred",
+    "up_for_retry",
+    "up_for_reschedule",
+    "restarting",
+    "awaiting_input",
+    "failed",
+    "upstream_failed",
+    "success",
+    "skipped",
+    "removed",
+    "no_status",
+)
+FINISHED_STATES = {"success", "failed", "upstream_failed", "skipped", "removed"}
+# States listed task by task in a run summary, in this order.
+DETAILED_STATES = ("running", "failed", "up_for_retry", "upstream_failed", "deferred", "awaiting_input")
+# States listed by name only.
+NAMED_STATES = ("queued", "scheduled", "up_for_reschedule", "restarting")
+
+
+def parse_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        # Python 3.10 does not accept a trailing "Z".
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def format_duration(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    seconds = int(max(seconds, 0))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def task_label(ti: dict[str, Any]) -> str:
+    map_index = ti.get("map_index", -1)
+    if map_index is None or map_index < 0:
+        return ti.get("task_id", "?")
+    return f"{ti.get('task_id')}[{map_index}]"
+
+
+def _since(start: str | None, now: datetime) -> str | None:
+    started = parse_timestamp(start)
+    return format_duration((now - started).total_seconds()) if started else None
+
+
+def _detail(ti: dict[str, Any], state: str, now: datetime) -> dict[str, Any]:
+    entry: dict[str, Any] = {"task": task_label(ti)}
+    max_tries = ti.get("max_tries")
+    if ti.get("try_number"):
+        entry["try"] = f"{ti['try_number']}/{max_tries + 1}" if max_tries is not None else ti["try_number"]
+    if state in ("running", "deferred", "awaiting_input"):
+        entry["started"] = ti.get("start_date")
+        entry["running_for"] = _since(ti.get("start_date"), now)
+    elif state in ("failed", "up_for_retry"):
+        entry["ended"] = ti.get("end_date")
+        entry["duration"] = format_duration(ti.get("duration"))
+    if state == "running" and ti.get("hostname"):
+        entry["hostname"] = ti["hostname"]
+    return {k: v for k, v in entry.items() if v is not None}
+
+
+def summarize_task_instances(
+    tis: list[dict[str, Any]], *, max_listed: int, now: datetime | None = None
+) -> dict[str, Any]:
+    """Counts per state plus the tasks worth looking at, for one DAG run."""
+    now = now or datetime.now(timezone.utc)
+    by_state: dict[str, list[dict[str, Any]]] = {}
+    for ti in tis:
+        by_state.setdefault(ti.get("state") or "no_status", []).append(ti)
+
+    counts = Counter({state: len(items) for state, items in by_state.items()})
+    ordered = [s for s in STATE_ORDER if s in counts] + sorted(s for s in counts if s not in STATE_ORDER)
+    finished = sum(counts[s] for s in FINISHED_STATES)
+    total = len(tis)
+
+    summary: dict[str, Any] = {
+        "task_instances": total,
+        "progress": f"{finished}/{total} finished ({finished * 100 // total if total else 0}%)",
+        "state_counts": {s: counts[s] for s in ordered},
+    }
+    truncated = False
+    for state in DETAILED_STATES:
+        items = by_state.get(state)
+        if not items:
+            continue
+        if state in ("running", "deferred", "awaiting_input"):
+            # Longest-running first.
+            items = sorted(items, key=lambda t: t.get("start_date") or "")
+        summary[state] = [_detail(t, state, now) for t in items[:max_listed]]
+        truncated |= len(items) > max_listed
+    for state in NAMED_STATES:
+        items = by_state.get(state)
+        if not items:
+            continue
+        summary[state] = [task_label(t) for t in items[:max_listed]]
+        truncated |= len(items) > max_listed
+    if truncated:
+        summary["note"] = (
+            f"Lists show at most {max_listed} tasks per state; "
+            "use list_task_instances with a state filter for the rest."
+        )
+    return summary
 
 
 def _render_error_detail(errors: Any) -> str:

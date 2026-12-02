@@ -1,15 +1,28 @@
 """MCP tool definitions for Airflow."""
 
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import __version__
-from .client import AirflowClient
+from .client import AirflowClient, Page
 from .config import AirflowConfig
-from .formatting import compact_dag, compact_dag_run, compact_task_instance, render_log
+from .formatting import (
+    compact_dag,
+    compact_dag_run,
+    compact_task_instance,
+    format_duration,
+    parse_timestamp,
+    render_log,
+    summarize_task_instances,
+)
+
+# Upper bound of task instances read by get_dag_run_summary.
+MAX_SUMMARY_TASKS = 10_000
 
 DagRunState = Literal["queued", "running", "success", "failed"]
 TaskInstanceState = Literal[
@@ -32,14 +45,20 @@ DagId = Annotated[str, Field(description="DAG id, e.g. 'example_bash_operator'")
 DagRunId = Annotated[str, Field(description="DAG run id, e.g. 'manual__2026-01-01T00:00:00+00:00'")]
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+Offset = Annotated[
+    int, Field(ge=0, description="Skip this many items (use next_offset from a previous call)")
+]
 
 INSTRUCTIONS = """\
 Tools for an Apache Airflow 3.x deployment (REST API v2).
 
 Typical flows:
+- "How is DAG X doing / what is running now": call get_dag_run_summary(dag_id) once. It picks the
+  current run itself and covers every task instance; do not page through list_task_instances for this.
 - Find DAGs: list_dags (filter by dag_id_pattern, tags, paused), then get_dag for details.
-- Debug a failure: list_dag_runs(dag_id, state=["failed"]) -> list_task_instances(dag_id, dag_run_id,
-  state=["failed", "upstream_failed"]) -> get_task_logs for the failing task.
+- Debug a failure: get_dag_run_summary (or list_dag_runs(dag_id, state=["failed"])) ->
+  list_task_instances(dag_id, dag_run_id, state=["failed", "upstream_failed"]) -> get_task_logs.
+- Listings return next_offset when more items exist; pass it as offset to continue.
 - DAG missing from the list: list_import_errors shows files that failed to parse.
 - Overall status: get_health.
 Write tools (trigger_dag_run, pause_dag, unpause_dag, clear_task_instances) are only present when the
@@ -51,6 +70,12 @@ cleared and only re-run with dry_run=false once they agree.
 def create_server(config: AirflowConfig, client: AirflowClient | None = None) -> MCPServer:
     airflow = client or AirflowClient(config)
     mcp = MCPServer("mairflow-mcp", version=__version__, instructions=INSTRUCTIONS)
+
+    def page_result(page: Page, key: str, items: list[dict[str, Any]], offset: int) -> dict[str, Any]:
+        result: dict[str, Any] = {"total_entries": page.total_entries, key: items}
+        if page.total_entries is not None and offset + len(page.items) < page.total_entries:
+            result["next_offset"] = offset + len(page.items)
+        return result
 
     # ------------------------------------------------------------ read tools
 
@@ -72,22 +97,20 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
         last_run_state: Annotated[
             DagRunState | None, Field(description="Only DAGs whose latest run is in this state")
         ] = None,
-        limit: Annotated[int, Field(ge=1, le=500)] = 50,
-        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=1000)] = 50,
+        offset: Offset = 0,
     ) -> dict[str, Any]:
         """List DAGs (stale DAGs whose file is gone are excluded), ordered by dag_id."""
-        data = await airflow.list_dags(
+        page = await airflow.list_dags(
             dag_id_pattern=dag_id_pattern,
             tags=tags,
             paused=paused,
             last_dag_run_state=last_run_state,
+            order_by="dag_id",
             limit=limit,
             offset=offset,
         )
-        return {
-            "total_entries": data.get("total_entries"),
-            "dags": [compact_dag(d) for d in data.get("dags", [])],
-        }
+        return page_result(page, "dags", [compact_dag(d) for d in page.items], offset)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_dag(dag_id: DagId) -> dict[str, Any]:
@@ -98,7 +121,8 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
     async def list_dag_runs(
         dag_id: Annotated[str, Field(description="DAG id, or '~' for runs of all DAGs")],
         state: Annotated[list[DagRunState] | None, Field(description="Only runs in these states")] = None,
-        limit: Annotated[int, Field(ge=1, le=200)] = 20,
+        limit: Annotated[int, Field(ge=1, le=500)] = 20,
+        offset: Offset = 0,
         order_by: Annotated[
             str,
             Field(
@@ -108,11 +132,67 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
         ] = "-run_after",
     ) -> dict[str, Any]:
         """List DAG runs, newest first by default."""
-        data = await airflow.list_dag_runs(dag_id, state=state, limit=limit, order_by=order_by)
-        return {
-            "total_entries": data.get("total_entries"),
-            "dag_runs": [compact_dag_run(r) for r in data.get("dag_runs", [])],
-        }
+        sort = [order_by]
+        if order_by.lstrip("-") != "id":
+            # Tie-breaker so pages never overlap.
+            sort.append("-id" if order_by.startswith("-") else "id")
+        page = await airflow.list_dag_runs(dag_id, state=state, order_by=sort, limit=limit, offset=offset)
+        return page_result(page, "dag_runs", [compact_dag_run(r) for r in page.items], offset)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_dag_run_summary(
+        dag_id: DagId,
+        dag_run_id: Annotated[
+            str | None,
+            Field(
+                description="Run to summarize. Default: the latest running run, "
+                "or the latest run when none is running"
+            ),
+        ] = None,
+        max_listed: Annotated[int, Field(ge=1, le=200, description="Max tasks listed per state")] = 30,
+    ) -> dict[str, Any]:
+        """One-call overview of a DAG run: progress, task counts per state, and which tasks are running
+        (and for how long), failed, retrying or waiting.
+
+        Reads every task instance of the run however many there are, so use this first for questions
+        like "how is DAG X doing" or "what is running now" instead of paging list_task_instances.
+        """
+        selected = None
+        other_running: list[str] = []
+        if dag_run_id is None:
+            newest_first = ["-run_after", "-id"]
+            running = await airflow.list_dag_runs(dag_id, state=["running"], order_by=newest_first, limit=20)
+            if running.items:
+                run = running.items[0]
+                other_running = [r["dag_run_id"] for r in running.items[1:]]
+                selected = "latest running run"
+            else:
+                latest = await airflow.list_dag_runs(dag_id, order_by=newest_first, limit=1)
+                if not latest.items:
+                    raise ToolError(f"DAG {dag_id} has no runs yet.")
+                run = latest.items[0]
+                selected = "no run is running; showing the latest run"
+        else:
+            run = await airflow.get_dag_run(dag_id, dag_run_id)
+
+        page = await airflow.list_task_instances(
+            dag_id, run["dag_run_id"], order_by="id", limit=MAX_SUMMARY_TASKS
+        )
+        now = datetime.now(timezone.utc)
+        summary: dict[str, Any] = {"dag_run": compact_dag_run(run)}
+        started = parse_timestamp(run.get("start_date"))
+        if started and run.get("state") in ("queued", "running"):
+            summary["dag_run"]["elapsed"] = format_duration((now - started).total_seconds())
+        if selected:
+            summary["selected"] = selected
+        if other_running:
+            summary["other_running_runs"] = other_running
+        summary.update(summarize_task_instances(page.items, max_listed=max_listed, now=now))
+        if page.total_entries is not None and page.total_entries > len(page.items):
+            summary["warning"] = (
+                f"The run has {page.total_entries} task instances; only {len(page.items)} were summarized."
+            )
+        return summary
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_dag_run(dag_id: DagId, dag_run_id: DagRunId) -> dict[str, Any]:
@@ -127,16 +207,17 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
             list[TaskInstanceState] | None, Field(description="Only task instances in these states")
         ] = None,
         task_id: Annotated[str | None, Field(description="Only this task (all map indexes)")] = None,
-        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        limit: Annotated[int, Field(ge=1, le=1000)] = 100,
+        offset: Offset = 0,
     ) -> dict[str, Any]:
-        """List the task instances of a DAG run with state, try number, timing and operator."""
-        data = await airflow.list_task_instances(
-            dag_id, dag_run_id, state=state, task_id=task_id, limit=limit, order_by="start_date"
+        """List task instances of a DAG run with state, try number, timing and operator.
+
+        Best with a state or task_id filter; for an overview of a whole run use get_dag_run_summary.
+        """
+        page = await airflow.list_task_instances(
+            dag_id, dag_run_id, state=state, task_id=task_id, order_by="id", limit=limit, offset=offset
         )
-        return {
-            "total_entries": data.get("total_entries"),
-            "task_instances": [compact_task_instance(t) for t in data.get("task_instances", [])],
-        }
+        return page_result(page, "task_instances", [compact_task_instance(t) for t in page.items], offset)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_task_logs(

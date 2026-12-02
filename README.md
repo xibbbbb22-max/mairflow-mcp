@@ -5,6 +5,7 @@
 - 接口按 Airflow **3.3.1** 的 OpenAPI 规范实现（`/api/v2`，JWT 认证）
 - 基于 MCP Python SDK 2.x（`MCPServer`）
 - 日志按 Airflow UI 的方式渲染，结构化日志中的异常堆栈（`error_detail`）会还原成标准的 Python traceback
+- 自动翻页：Airflow 每页最多返回 100 条（`[api] maximum_page_limit`），列表类工具会自动取够 `limit` 条，剩余部分通过返回的 `next_offset` 继续获取
 - 支持只读模式，写操作（触发、暂停、清除重跑）可以整体关闭
 
 > 不支持 Airflow 2.x（`/api/v1`、Basic Auth）。
@@ -17,6 +18,7 @@
 | `list_dags` | 只读 | 列出 DAG，可按 dag_id 模糊匹配、标签、是否暂停、最近一次运行状态过滤 |
 | `get_dag` | 只读 | 单个 DAG 的详细信息（调度、参数、负责人、文件位置、文档等） |
 | `list_dag_runs` | 只读 | 列出 DAG 运行记录，默认按最新排序；`dag_id` 传 `~` 可查看所有 DAG 的运行 |
+| `get_dag_run_summary` | 只读 | **一次调用看清一次运行**：自动选中当前运行（没有运行中的就选最近一次），读取全部任务实例，返回进度、各状态数量，以及正在运行（含已运行时长）、失败、重试、等待中的任务 |
 | `get_dag_run` | 只读 | 单次运行的详情（conf、数据区间、DAG 版本等） |
 | `list_task_instances` | 只读 | 某次运行中各任务的状态、重试次数、耗时、算子 |
 | `get_task_logs` | 只读 | 任务日志（默认最近一次尝试，返回末尾 N 行） |
@@ -134,6 +136,7 @@ claude mcp add airflow \
 
 可以直接用自然语言提问，例如：
 
+- "看看 `hive_dw_daily` 当前运行的任务情况"（一次 `get_dag_run_summary` 调用即可，任务再多也不需要反复查询）
 - "列出所有带 `prod` 标签、最近一次运行失败的 DAG"
 - "`etl_daily` 昨天那次运行为什么失败？把出错任务的日志贴出来"
 - "为什么我的 `sales_report` DAG 在列表里看不到？"（会用到 `list_import_errors`）

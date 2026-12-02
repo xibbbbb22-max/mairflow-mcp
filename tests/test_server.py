@@ -20,6 +20,7 @@ READ_TOOLS = {
     "get_dag",
     "list_dag_runs",
     "get_dag_run",
+    "get_dag_run_summary",
     "list_task_instances",
     "get_task_logs",
     "list_import_errors",
@@ -258,3 +259,112 @@ async def test_api_errors_are_returned_to_the_model(server) -> None:
     assert result.is_error
     assert "HTTP 404" in text_of(result)
     assert "/api/v2/dags/missing/details" in text_of(result)
+
+
+def big_run_task_instances() -> list[dict]:
+    """250 plain tasks plus a task mapped over 120 items: 370 task instances, 4 API pages."""
+    tis = []
+    for i in range(250):
+        state = "success" if i < 200 else "running" if i < 205 else "failed" if i < 207 else None
+        tis.append(
+            {
+                "task_id": f"load_{i:03}",
+                "map_index": -1,
+                "state": state,
+                "try_number": 1 if state else 0,
+                "max_tries": 0,
+                "start_date": f"2026-01-01T00:{i % 60:02}:00Z" if state else None,
+            }
+        )
+    for m in range(120):
+        tis.append({"task_id": "split", "map_index": m, "state": "queued" if m < 50 else "success"})
+    return tis
+
+
+async def test_dag_run_summary_picks_running_run_and_reads_every_page(
+    fake_airflow: FakeAirflow, server
+) -> None:
+    fake_airflow.add_collection(
+        "/api/v2/dags/etl/dagRuns",
+        "dag_runs",
+        [
+            {"dag_run_id": RUN_ID, "dag_id": "etl", "state": "running", "start_date": "2026-01-01T00:00:00Z"},
+            {"dag_run_id": "manual__older", "dag_id": "etl", "state": "running"},
+        ],
+    )
+    fake_airflow.add_collection(f"{RUN_PATH}/taskInstances", "task_instances", big_run_task_instances())
+
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("get_dag_run_summary", {"dag_id": "etl", "max_listed": 10})
+
+    summary = result.structured_content
+    assert not result.is_error, text_of(result)
+    assert summary["dag_run"]["dag_run_id"] == RUN_ID
+    assert "elapsed" in summary["dag_run"]
+    assert summary["selected"] == "latest running run"
+    assert summary["other_running_runs"] == ["manual__older"]
+    assert summary["task_instances"] == 370
+    assert summary["progress"] == "272/370 finished (73%)"
+    assert summary["state_counts"] == {
+        "running": 5,
+        "queued": 50,
+        "failed": 2,
+        "success": 270,
+        "no_status": 43,
+    }
+    assert [t["task"] for t in summary["running"]] == [
+        "load_200",
+        "load_201",
+        "load_202",
+        "load_203",
+        "load_204",
+    ]
+    assert summary["queued"][:2] == ["split[0]", "split[1]"]
+    assert len(summary["queued"]) == 10
+    assert "note" in summary
+    run_query = [r for r in fake_airflow.api_requests() if r.url.path.endswith("/dagRuns")][0].url.params
+    assert run_query.get_list("state") == ["running"]
+    assert run_query.get_list("order_by") == ["-run_after", "-id"]
+
+
+async def test_dag_run_summary_falls_back_to_latest_run(fake_airflow: FakeAirflow, server) -> None:
+    def runs(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get_list("state") == ["running"]:
+            return httpx.Response(200, json={"dag_runs": [], "total_entries": 0})
+        return httpx.Response(
+            200, json={"dag_runs": [{"dag_run_id": RUN_ID, "state": "success"}], "total_entries": 1}
+        )
+
+    fake_airflow.routes[("GET", "/api/v2/dags/etl/dagRuns")] = runs
+    fake_airflow.add_collection(
+        f"{RUN_PATH}/taskInstances", "task_instances", [{"task_id": "a", "state": "success", "map_index": -1}]
+    )
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("get_dag_run_summary", {"dag_id": "etl"})
+    summary = result.structured_content
+    assert summary["selected"] == "no run is running; showing the latest run"
+    assert summary["progress"] == "1/1 finished (100%)"
+    assert "elapsed" not in summary["dag_run"]
+
+
+async def test_dag_run_summary_without_runs(fake_airflow: FakeAirflow, server) -> None:
+    fake_airflow.add_collection("/api/v2/dags/etl/dagRuns", "dag_runs", [])
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("get_dag_run_summary", {"dag_id": "etl"})
+    assert result.is_error
+    assert "has no runs yet" in text_of(result)
+
+
+async def test_list_task_instances_reports_next_offset(fake_airflow: FakeAirflow, server) -> None:
+    fake_airflow.add_collection(f"{RUN_PATH}/taskInstances", "task_instances", big_run_task_instances())
+    async with Client(server) as mcp:
+        first = await mcp.call_tool(
+            "list_task_instances", {"dag_id": "etl", "dag_run_id": RUN_ID, "limit": 150}
+        )
+        last = await mcp.call_tool(
+            "list_task_instances", {"dag_id": "etl", "dag_run_id": RUN_ID, "limit": 300, "offset": 150}
+        )
+    assert len(first.structured_content["task_instances"]) == 150
+    assert first.structured_content["next_offset"] == 150
+    assert len(last.structured_content["task_instances"]) == 220
+    assert "next_offset" not in last.structured_content
