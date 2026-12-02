@@ -219,7 +219,8 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
         )
         return page_result(page, "task_instances", [compact_task_instance(t) for t in page.items], offset)
 
-    @mcp.tool(annotations=READ_ONLY)
+    # Plain text output: Codex would otherwise hand the model a JSON-escaped {"result": "..."} string.
+    @mcp.tool(annotations=READ_ONLY, structured_output=False)
     async def get_task_logs(
         dag_id: DagId,
         dag_run_id: DagRunId,
@@ -231,6 +232,10 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
         max_lines: Annotated[
             int, Field(ge=1, le=5000, description="Return only the last N lines of the log")
         ] = 200,
+        contains: Annotated[
+            str | None,
+            Field(description="Only log entries containing this text, case-insensitive (e.g. 'error')"),
+        ] = None,
     ) -> str:
         """Log of one task attempt as plain text (tail), with Python tracebacks reconstructed."""
         header_state = ""
@@ -245,10 +250,12 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
                 )
 
         data = await airflow.get_task_log(dag_id, dag_run_id, task_id, try_number, map_index)
-        lines = render_log(data.get("content") or [])
+        lines, entries = render_log(data.get("content") or [], contains)
         shown = lines[-max_lines:]
         target = task_id if map_index < 0 else f"{task_id}[{map_index}]"
         header = f"# Log {dag_id} / {dag_run_id} / {target}, try {try_number}{header_state}"
+        if contains:
+            header += f", {entries} entries containing {contains!r}"
         if len(shown) < len(lines):
             header += f" (last {len(shown)} of {len(lines)} lines)"
         elif not lines:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -42,8 +43,6 @@ TASK_INSTANCE_FIELDS = (
     "map_index",
     "rendered_map_index",
     "state",
-    "try_number",
-    "max_tries",
     "operator_name",
     "start_date",
     "end_date",
@@ -57,9 +56,42 @@ TASK_INSTANCE_FIELDS = (
 _LOG_CONTEXT_KEYS = {"dag_id", "task_id", "run_id", "try_number", "map_index", "ti_id"}
 
 
+TIMESTAMP_FIELDS = {
+    "start_date",
+    "end_date",
+    "queued_at",
+    "run_after",
+    "logical_date",
+    "next_dagrun_run_after",
+}
+_FRACTIONAL_SECONDS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d+(Z|[+-]\d\d:\d\d)?$")
+
+
+def short_timestamp(value: Any) -> Any:
+    """Drop fractional seconds: '2026-01-01T03:11:25.428748Z' -> '2026-01-01T03:11:25Z'."""
+    if isinstance(value, str):
+        match = _FRACTIONAL_SECONDS.match(value)
+        if match:
+            return match.group(1) + (match.group(2) or "")
+    return value
+
+
 def pick(data: dict[str, Any], fields: Iterable[str]) -> dict[str, Any]:
-    """Keep the listed fields, dropping ones that are missing or null."""
-    return {f: data[f] for f in fields if data.get(f) is not None}
+    """Keep the listed fields, dropping ones that are missing or null; shorten timestamps."""
+    return {
+        f: short_timestamp(data[f]) if f in TIMESTAMP_FIELDS else data[f]
+        for f in fields
+        if data.get(f) is not None
+    }
+
+
+def attempt(ti: dict[str, Any]) -> str | None:
+    """'2/3' = second attempt out of three allowed; None before the first attempt."""
+    try_number = ti.get("try_number")
+    if not try_number:
+        return None
+    max_tries = ti.get("max_tries")
+    return f"{try_number}/{max_tries + 1}" if max_tries is not None else str(try_number)
 
 
 def compact_dag(dag: dict[str, Any]) -> dict[str, Any]:
@@ -83,6 +115,9 @@ def compact_task_instance(ti: dict[str, Any]) -> dict[str, Any]:
         out.pop("map_index")
     if "state" not in out:
         out["state"] = None  # "no status" is meaningful, keep it explicit
+    try_label = attempt(ti)
+    if try_label:
+        out["try"] = try_label
     return out
 
 
@@ -146,15 +181,12 @@ def _since(start: str | None, now: datetime) -> str | None:
 
 
 def _detail(ti: dict[str, Any], state: str, now: datetime) -> dict[str, Any]:
-    entry: dict[str, Any] = {"task": task_label(ti)}
-    max_tries = ti.get("max_tries")
-    if ti.get("try_number"):
-        entry["try"] = f"{ti['try_number']}/{max_tries + 1}" if max_tries is not None else ti["try_number"]
+    entry: dict[str, Any] = {"task": task_label(ti), "try": attempt(ti)}
     if state in ("running", "deferred", "awaiting_input"):
-        entry["started"] = ti.get("start_date")
+        entry["started"] = short_timestamp(ti.get("start_date"))
         entry["running_for"] = _since(ti.get("start_date"), now)
     elif state in ("failed", "up_for_retry"):
-        entry["ended"] = ti.get("end_date")
+        entry["ended"] = short_timestamp(ti.get("end_date"))
         entry["duration"] = format_duration(ti.get("duration"))
     if state == "running" and ti.get("hostname"):
         entry["hostname"] = ti["hostname"]
@@ -256,9 +288,17 @@ def render_log_message(message: Any) -> str:
     return line
 
 
-def render_log(content: Iterable[Any]) -> list[str]:
-    """Render log content into physical lines."""
+def render_log(content: Iterable[Any], contains: str | None = None) -> tuple[list[str], int]:
+    """Render log content into physical lines.
+
+    With ``contains``, keep only entries whose rendered text contains it (case-insensitive); an
+    entry with a traceback is kept or dropped as a whole. Returns the lines and the entry count.
+    """
+    entries = [render_log_message(message) for message in content]
+    if contains:
+        needle = contains.casefold()
+        entries = [e for e in entries if needle in e.casefold()]
     lines: list[str] = []
-    for message in content:
-        lines.extend(render_log_message(message).splitlines() or [""])
-    return lines
+    for entry in entries:
+        lines.extend(entry.splitlines() or [""])
+    return lines, len(entries)

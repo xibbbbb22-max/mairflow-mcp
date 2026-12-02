@@ -21,7 +21,7 @@
 | `get_dag_run_summary` | 只读 | **一次调用看清一次运行**：自动选中当前运行（没有运行中的就选最近一次），读取全部任务实例，返回进度、各状态数量，以及正在运行（含已运行时长）、失败、重试、等待中的任务 |
 | `get_dag_run` | 只读 | 单次运行的详情（conf、数据区间、DAG 版本等） |
 | `list_task_instances` | 只读 | 某次运行中各任务的状态、重试次数、耗时、算子 |
-| `get_task_logs` | 只读 | 任务日志（默认最近一次尝试，返回末尾 N 行） |
+| `get_task_logs` | 只读 | 任务日志（默认最近一次尝试，返回末尾 N 行），可用 `contains` 只看包含关键词的日志条目（如 `error`），带堆栈的条目整条保留 |
 | `list_import_errors` | 只读 | 解析失败的 DAG 文件及其堆栈（排查"DAG 不见了"） |
 | `trigger_dag_run` | 写 | 触发一次新的 DAG 运行，可传 `conf` |
 | `pause_dag` / `unpause_dag` | 写 | 暂停 / 恢复 DAG |
@@ -153,7 +153,7 @@ uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp \
 - 所有 MCP 请求都必须带 `Authorization: Bearer <令牌>`，否则返回 401。不设置 `MAIRFLOW_MCP_TOKEN` 时服务拒绝启动（确实不需要认证时可加 `--no-auth`）
 - `MAIRFLOW_MCP_TOKEN` 可以用逗号分隔多个令牌，比如每人一个；删掉某个令牌并重启服务即可撤销
 - 默认是无状态模式：每个请求直接返回普通 JSON，不保持会话、不使用流式长连接，所以经过会缓冲或掐断长连接的网关也没问题，服务重启也不影响已连接的客户端。需要 SSE 流式响应和会话时加 `--stateful`
-- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.3.1`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.1`
+- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.3.2`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.2`
 
 ### 2. 让域名访问到服务
 

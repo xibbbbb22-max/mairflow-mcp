@@ -368,3 +368,89 @@ async def test_list_task_instances_reports_next_offset(fake_airflow: FakeAirflow
     assert first.structured_content["next_offset"] == 150
     assert len(last.structured_content["task_instances"]) == 220
     assert "next_offset" not in last.structured_content
+
+
+LOG_CONTENT = [
+    {"timestamp": "2026-01-01T00:00:01Z", "event": "Reading partition dt=2026-01-01", "level": "info"},
+    {"timestamp": "2026-01-01T00:00:02Z", "event": "Loaded 120 rows", "level": "info"},
+    {
+        "timestamp": "2026-01-01T00:00:03Z",
+        "event": "Task failed with exception",
+        "level": "error",
+        "error_detail": [
+            {
+                "exc_type": "HiveError",
+                "exc_value": "Table not found: dw.orders",
+                "frames": [{"filename": "/dags/etl.py", "lineno": 7, "name": "load"}],
+            }
+        ],
+    },
+]
+
+
+async def test_task_logs_are_plain_text_not_structured(fake_airflow: FakeAirflow, server) -> None:
+    fake_airflow.add(
+        "GET",
+        f"{RUN_PATH}/taskInstances/load/logs/1",
+        {"continuation_token": None, "content": LOG_CONTENT},
+    )
+    async with Client(server) as mcp:
+        result = await mcp.call_tool(
+            "get_task_logs", {"dag_id": "etl", "dag_run_id": RUN_ID, "task_id": "load", "try_number": 1}
+        )
+        tools = {t.name: t for t in (await mcp.list_tools()).tools}
+    # Codex sends structured_content when present; a plain string keeps the log readable.
+    assert result.structured_content is None
+    assert tools["get_task_logs"].output_schema is None
+    assert 'File "/dags/etl.py", line 7, in load' in text_of(result)
+
+
+async def test_task_logs_contains_filter_keeps_tracebacks_whole(fake_airflow: FakeAirflow, server) -> None:
+    fake_airflow.add(
+        "GET",
+        f"{RUN_PATH}/taskInstances/load/logs/1",
+        {"continuation_token": None, "content": LOG_CONTENT},
+    )
+    async with Client(server) as mcp:
+        result = await mcp.call_tool(
+            "get_task_logs",
+            {"dag_id": "etl", "dag_run_id": RUN_ID, "task_id": "load", "try_number": 1, "contains": "ORDERS"},
+        )
+    lines = text_of(result).splitlines()
+    assert lines[0] == f"# Log etl / {RUN_ID} / load, try 1, 1 entries containing 'ORDERS'"
+    assert lines[1] == "[2026-01-01T00:00:03Z] ERROR - Task failed with exception"
+    assert lines[-1] == "HiveError: Table not found: dw.orders"
+    assert "Loaded 120 rows" not in text_of(result)
+
+
+async def test_task_instances_are_compact(fake_airflow: FakeAirflow, server) -> None:
+    fake_airflow.add_collection(
+        f"{RUN_PATH}/taskInstances",
+        "task_instances",
+        [
+            {
+                "task_id": "load",
+                "map_index": -1,
+                "state": "up_for_retry",
+                "try_number": 2,
+                "max_tries": 3,
+                "start_date": "2026-01-01T03:11:25.428748Z",
+                "end_date": "2026-01-01T03:11:30.084202+00:00",
+                "duration": 4.655,
+                "operator_name": "HiveOperator",
+            }
+        ],
+    )
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("list_task_instances", {"dag_id": "etl", "dag_run_id": RUN_ID})
+    assert result.structured_content["task_instances"] == [
+        {
+            "task_id": "load",
+            "state": "up_for_retry",
+            "operator_name": "HiveOperator",
+            "start_date": "2026-01-01T03:11:25Z",
+            "end_date": "2026-01-01T03:11:30+00:00",
+            "duration": 4.655,
+            "try": "2/4",
+        }
+    ]
