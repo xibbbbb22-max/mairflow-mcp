@@ -11,7 +11,7 @@ from mairflow_mcp.server import create_server
 
 pytestmark = pytest.mark.anyio
 
-DOMAIN = "mai-airflow.in.taou.com"
+DOMAIN = "airflow.example.com"
 TOKEN = "s3cret-token"
 INITIALIZE = {
     "jsonrpc": "2.0",
