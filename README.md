@@ -145,19 +145,19 @@ export AIRFLOW_PASSWORD=<airflow密码>
 export MAIRFLOW_MCP_TOKEN=$(openssl rand -hex 32)   # 客户端连接用的令牌，记下来
 echo $MAIRFLOW_MCP_TOKEN
 
-uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0 mairflow-mcp \
+uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp \
   --transport streamable-http --host 0.0.0.0 --port 8080
 ```
 
 - MCP 地址：`http://mai-airflow.in.taou.com/mcp`；健康检查：`http://mai-airflow.in.taou.com/healthz`（无需令牌，可给负载均衡用）
 - 所有 MCP 请求都必须带 `Authorization: Bearer <令牌>`，否则返回 401。不设置 `MAIRFLOW_MCP_TOKEN` 时服务拒绝启动（确实不需要认证时可加 `--no-auth`）
 - `MAIRFLOW_MCP_TOKEN` 可以用逗号分隔多个令牌，比如每人一个；删掉某个令牌并重启服务即可撤销
-- 地址里的 `@v0.3.0` 固定了版本，升级时改成新的版本号再重启
+- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.3.0`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0`
 
 如果前面的 nginx 等反向代理和服务在**同一台机器**上，服务改为只监听本机，并放行域名（否则请求会因 Host 头不符被拒绝，返回 421）：
 
 ```bash
-uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0 mairflow-mcp \
+uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp \
   --transport streamable-http --host 127.0.0.1 --port 8080 --allowed-host mai-airflow.in.taou.com
 ```
 
@@ -193,7 +193,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=/etc/mairflow-mcp.env
-ExecStart=/usr/local/bin/uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0 mairflow-mcp --transport streamable-http --host 0.0.0.0 --port 8080
+ExecStart=/usr/local/bin/uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp --transport streamable-http --host 0.0.0.0 --port 8080
 Restart=on-failure
 
 [Install]
