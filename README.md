@@ -132,7 +132,7 @@ claude mcp add airflow \
 
 ## 远程部署（HTTP 模式）
 
-以 Streamable HTTP 方式运行后，客户端通过网址连接（`http://<域名>/mcp`），不需要在本机安装任何东西。下面以域名 `mai-airflow.in.taou.com` 转发到 `10.30.0.23:8080` 为例。
+以 Streamable HTTP 方式运行后，客户端通过网址连接（`http://<域名>/mcp`），不需要在本机安装任何东西。下面以公司统一网关把域名 `mai-airflow.in.taou.com` 转发到 `10.30.0.23:8080` 为例：服务直接监听 `0.0.0.0:8080`，网关能访问到这个端口即可。
 
 ### 1. 在服务器上启动
 
@@ -149,19 +149,20 @@ uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp \
   --transport streamable-http --host 0.0.0.0 --port 8080
 ```
 
-- MCP 地址：`http://mai-airflow.in.taou.com/mcp`；健康检查：`http://mai-airflow.in.taou.com/healthz`（无需令牌，可给负载均衡用）
+- MCP 地址：`http://mai-airflow.in.taou.com/mcp`；健康检查：`http://mai-airflow.in.taou.com/healthz`（无需令牌，可给网关或负载均衡用）
+- 默认是无状态模式：每个请求直接返回普通 JSON，不保持会话、不使用流式长连接，所以经过会缓冲或掐断长连接的网关也没问题，服务重启也不影响已连接的客户端。需要 SSE 流式响应和会话时加 `--stateful`
 - 所有 MCP 请求都必须带 `Authorization: Bearer <令牌>`，否则返回 401。不设置 `MAIRFLOW_MCP_TOKEN` 时服务拒绝启动（确实不需要认证时可加 `--no-auth`）
 - `MAIRFLOW_MCP_TOKEN` 可以用逗号分隔多个令牌，比如每人一个；删掉某个令牌并重启服务即可撤销
-- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.3.0`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.0`
+- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.3.1`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.1`
 
-如果前面的 nginx 等反向代理和服务在**同一台机器**上，服务改为只监听本机，并放行域名（否则请求会因 Host 头不符被拒绝，返回 421）：
+如果你自己在**同一台机器**上用 nginx 等反向代理转发，服务可以只监听本机，但要放行域名（否则请求会因 Host 头不符被拒绝，返回 421）：
 
 ```bash
 uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp \
   --transport streamable-http --host 127.0.0.1 --port 8080 --allowed-host mai-airflow.in.taou.com
 ```
 
-nginx 转发时建议关闭缓冲并延长超时，MCP 会用流式响应：
+对应的 nginx 配置（使用 `--stateful` 时，关闭缓冲和延长超时是必需的）：
 
 ```nginx
 location / {

@@ -4,7 +4,10 @@ Adds what a deployment behind a domain needs on top of the SDK's HTTP app:
 
 - bearer-token authentication for every MCP request (``MAIRFLOW_MCP_TOKEN``);
 - Host-header allow-list, so a reverse proxy can forward requests for a domain;
-- an unauthenticated ``/healthz`` endpoint for load balancers.
+- an unauthenticated ``/healthz`` endpoint for load balancers;
+- stateless mode by default: every POST gets a plain JSON response and no session is kept, so
+  gateways that buffer or cut long-lived streams do no harm, and restarting the server does not
+  break connected clients. None of the tools needs server-to-client streaming.
 """
 
 from __future__ import annotations
@@ -90,15 +93,23 @@ def build_http_app(
     host: str = "127.0.0.1",
     allowed_hosts: Sequence[str] = (),
     path: str = "/mcp",
+    stateless: bool = True,
 ) -> ASGIApp:
-    """The Starlette app serving MCP at ``path``, wrapped with token auth when tokens are given."""
+    """The Starlette app serving MCP at ``path``, wrapped with token auth when tokens are given.
+
+    ``stateless=False`` keeps MCP sessions and answers with SSE streams (the SDK default).
+    """
 
     @server.custom_route(HEALTH_PATH, methods=["GET"])
     async def healthz(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "version": __version__})
 
     app = server.streamable_http_app(
-        streamable_http_path=path, host=host, transport_security=transport_security(allowed_hosts)
+        streamable_http_path=path,
+        host=host,
+        transport_security=transport_security(allowed_hosts),
+        stateless_http=stateless,
+        json_response=stateless,
     )
     if tokens:
         return BearerTokenMiddleware(app, tokens)
@@ -112,8 +123,9 @@ def run_http(
     host: str,
     port: int,
     allowed_hosts: Sequence[str] = (),
+    stateless: bool = True,
 ) -> None:
     import uvicorn
 
-    app = build_http_app(server, tokens=tokens, host=host, allowed_hosts=allowed_hosts)
+    app = build_http_app(server, tokens=tokens, host=host, allowed_hosts=allowed_hosts, stateless=stateless)
     uvicorn.run(app, host=host, port=port, log_level="info")

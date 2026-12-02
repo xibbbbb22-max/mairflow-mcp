@@ -48,6 +48,12 @@ def main(argv: list[str] | None = None) -> None:
         "Enables Host-header checks; repeatable. Also read from MAIRFLOW_ALLOWED_HOSTS (comma-separated).",
     )
     http.add_argument(
+        "--stateful",
+        action="store_true",
+        help="Keep MCP sessions and stream responses over SSE. By default every request is answered "
+        "with plain JSON and no session is kept, which works through any gateway and survives restarts.",
+    )
+    http.add_argument(
         "--no-auth",
         action="store_true",
         help="Serve without a bearer token. Anyone who can reach the port can use your Airflow account.",
@@ -79,7 +85,14 @@ def main(argv: list[str] | None = None) -> None:
     if not tokens:
         print("mairflow-mcp: WARNING: serving without authentication (--no-auth)", file=sys.stderr)
     allowed_hosts = [*args.allowed_host, *_split(os.environ.get("MAIRFLOW_ALLOWED_HOSTS"))]
-    run_http(server, tokens=tokens, host=args.host, port=args.port, allowed_hosts=allowed_hosts)
+    run_http(
+        server,
+        tokens=tokens,
+        host=args.host,
+        port=args.port,
+        allowed_hosts=allowed_hosts,
+        stateless=not args.stateful,
+    )
 
 
 if __name__ == "__main__":

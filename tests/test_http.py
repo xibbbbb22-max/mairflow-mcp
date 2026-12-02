@@ -95,3 +95,26 @@ def test_http_transport_requires_a_token(monkeypatch, capsys) -> None:
         main(["--transport", "streamable-http"])
     assert exit_info.value.code == 2
     assert "needs MAIRFLOW_MCP_TOKEN" in capsys.readouterr().err
+
+
+async def test_stateless_json_by_default() -> None:
+    async with http_client(tokens=[TOKEN], host="0.0.0.0") as client:
+        init = await initialize(client, TOKEN)
+        # No session id to carry over: any later request stands on its own (e.g. after a restart).
+        tools = await client.post(
+            "/mcp",
+            headers={**MCP_HEADERS, "Authorization": f"Bearer {TOKEN}", "MCP-Protocol-Version": "2025-06-18"},
+            content=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+    assert init.headers["content-type"].startswith("application/json")
+    assert "mcp-session-id" not in init.headers
+    assert tools.status_code == 200, tools.text
+    assert "get_dag_run_summary" in {t["name"] for t in tools.json()["result"]["tools"]}
+
+
+async def test_stateful_mode_keeps_sessions() -> None:
+    async with http_client(tokens=[TOKEN], host="0.0.0.0", stateless=False) as client:
+        init = await initialize(client, TOKEN)
+    assert init.status_code == 200
+    assert init.headers["content-type"].startswith("text/event-stream")
+    assert init.headers["mcp-session-id"]
