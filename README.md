@@ -130,6 +130,84 @@ claude mcp add airflow \
 }
 ```
 
+### Codex
+
+在 `~/.codex/config.toml` 中添加：
+
+```toml
+[mcp_servers.mai-airflow]
+command = "uvx"
+args = ["--from", "git+https://github.com/xibbbbb22-max/mairflow-mcp", "mairflow-mcp"]
+startup_timeout_sec = 120
+
+[mcp_servers.mai-airflow.env]
+AIRFLOW_BASE_URL = "https://airflow.example.com"
+AIRFLOW_USERNAME = "<账号>"
+AIRFLOW_PASSWORD = "<密码>"
+MAIRFLOW_READ_ONLY = "true"
+```
+
+- `startup_timeout_sec`：首次启动或升级后要下载依赖，Codex 默认的 30 秒启动超时在网络较慢时可能不够
+- 需要写操作时把 `MAIRFLOW_READ_ONLY` 改为 `"false"`，并让 Codex 在每次调用写操作前征求确认：
+
+```toml
+[mcp_servers.mai-airflow.tools.trigger_dag_run]
+approval_mode = "prompt"
+
+[mcp_servers.mai-airflow.tools.clear_task_instances]
+approval_mode = "prompt"
+
+[mcp_servers.mai-airflow.tools.pause_dag]
+approval_mode = "prompt"
+
+[mcp_servers.mai-airflow.tools.unpause_dag]
+approval_mode = "prompt"
+```
+
+- 想固定版本（不随 `main` 更新、离线也能启动），把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@<提交号>`
+
+### 长期使用：密码存进 macOS 钥匙串（推荐）
+
+只配置 `AIRFLOW_TOKEN` 时，令牌默认 24 小时过期，过期后需要手动更换；配置账号密码后，令牌过期会自动重新登录，无需处理。为了不把密码明文写在配置文件里，可以把它存进 macOS 钥匙串，启动时再读取。
+
+**1. 存入本地钥匙串**（按提示输入两次密码，输入时不显示）：
+
+```bash
+security add-generic-password -a <账号> -s mai-airflow-mcp -w
+```
+
+> 「密码」App 或 Safari 保存的网站密码通常同步在 iCloud 钥匙串中，`security` 命令读取不到（报 `could not be found`），所以需要单独存一份。以后修改了 Airflow 密码，在上面的命令中加 `-U` 重新执行一次以覆盖。
+
+**2. 确认能读出**（打印 `ok` 即可；如弹窗询问是否允许访问，选「始终允许」，否则 Codex 在后台启动时会卡在弹窗上）：
+
+```bash
+security find-generic-password -s mai-airflow-mcp -w >/dev/null && echo ok
+```
+
+**3. 确认账号能用密码换取 API 令牌**（返回 `201` 即可；返回 401/403 通常说明该账号只能 SSO 登录，需要找管理员开一个用密码登录的专用账号）：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://airflow.example.com/auth/token -H 'Content-Type: application/json' -d "{\"username\":\"<账号>\",\"password\":\"$(security find-generic-password -s mai-airflow-mcp -w)\"}"
+```
+
+**4. Codex 配置**：通过 `/bin/sh` 先从钥匙串读出密码再启动服务，配置文件里不出现密码：
+
+```toml
+[mcp_servers.mai-airflow]
+command = "/bin/sh"
+args = ["-c", "AIRFLOW_PASSWORD=\"$(security find-generic-password -s mai-airflow-mcp -w)\" exec uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp"]
+startup_timeout_sec = 120
+
+[mcp_servers.mai-airflow.env]
+AIRFLOW_BASE_URL = "https://airflow.example.com"
+AIRFLOW_USERNAME = "<账号>"
+MAIRFLOW_READ_ONLY = "true"
+```
+
+重启 Codex 后调用一次 `get_health` 验证。如果读取钥匙串失败，服务会报 `AIRFLOW_USERNAME and AIRFLOW_PASSWORD must be set together` 并拒绝启动，回到第 2 步检查即可。
+
+建议为 MCP 使用专用的低权限账号：用个人账号时，Airflow 审计日志里无法区分人工操作和 AI 操作。
+
 ## 远程部署（HTTP 模式）
 
 以 Streamable HTTP 方式运行后，客户端通过网址连接（`http://<域名>/mcp`），不需要在本机安装任何东西。下文用 `airflow.example.com` 代表你的域名、`10.0.0.10` 代表服务器内网 IP。
