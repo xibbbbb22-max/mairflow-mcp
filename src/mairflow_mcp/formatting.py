@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
+
+# Zone for displayed timestamps; set from the server config (MAIRFLOW_TIMEZONE / local zone).
+_display_tz: tzinfo = timezone.utc
+
+
+def set_display_timezone(tz: tzinfo) -> None:
+    global _display_tz
+    _display_tz = tz
+
 
 DAG_FIELDS = (
     "dag_id",
@@ -64,16 +72,21 @@ TIMESTAMP_FIELDS = {
     "logical_date",
     "next_dagrun_run_after",
 }
-_FRACTIONAL_SECONDS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d+(Z|[+-]\d\d:\d\d)?$")
 
 
 def short_timestamp(value: Any) -> Any:
-    """Drop fractional seconds: '2026-01-01T03:11:25.428748Z' -> '2026-01-01T03:11:25Z'."""
-    if isinstance(value, str):
-        match = _FRACTIONAL_SECONDS.match(value)
-        if match:
-            return match.group(1) + (match.group(2) or "")
-    return value
+    """Airflow's UTC timestamp in the display zone, to the second.
+
+    '2026-01-01T17:11:25.428748Z' -> '2026-01-02T01:11:25+08:00' in Asia/Shanghai ('...Z' in UTC).
+    Anything that is not an aware timestamp is returned unchanged.
+    """
+    if not isinstance(value, str):
+        return value
+    parsed = parse_timestamp(value)
+    if parsed is None or parsed.tzinfo is None:
+        return value
+    text = parsed.astimezone(_display_tz).replace(microsecond=0).isoformat()
+    return text[:-6] + "Z" if text.endswith("+00:00") else text
 
 
 def pick(data: dict[str, Any], fields: Iterable[str]) -> dict[str, Any]:
@@ -138,8 +151,10 @@ def compact_task(task: dict[str, Any], *, with_dependencies: bool = True) -> dic
     return out
 
 
-def compact_task_instance(ti: dict[str, Any]) -> dict[str, Any]:
-    out = pick(ti, TASK_INSTANCE_FIELDS)
+def compact_task_instance(ti: dict[str, Any], *, with_context: bool = False) -> dict[str, Any]:
+    """``with_context`` adds dag_id and dag_run_id, for listings that span runs."""
+    out = pick(ti, ("dag_id", "dag_run_id")) if with_context else {}
+    out.update(pick(ti, TASK_INSTANCE_FIELDS))
     if out.get("map_index") == -1:
         out.pop("map_index")
     if "state" not in out:
@@ -331,3 +346,229 @@ def render_log(content: Iterable[Any], contains: str | None = None) -> tuple[lis
     for entry in entries:
         lines.extend(entry.splitlines() or [""])
     return lines, len(entries)
+
+
+# ---------------------------------------------------------------- pools
+
+
+def compact_pool(pool: dict[str, Any]) -> dict[str, Any]:
+    unlimited = pool.get("slots") == -1
+    out: dict[str, Any] = {
+        "name": pool.get("name"),
+        "slots": "unlimited" if unlimited else pool.get("slots"),
+        "running": pool.get("running_slots", 0),
+        "queued": pool.get("queued_slots", 0),
+        "scheduled": pool.get("scheduled_slots", 0),
+        "deferred": pool.get("deferred_slots", 0),
+        "open": "unlimited" if unlimited else pool.get("open_slots"),
+    }
+    if not unlimited and (pool.get("open_slots") or 0) <= 0:
+        out["full"] = True
+    if pool.get("description"):
+        out["description"] = pool["description"]
+    return out
+
+
+# ------------------------------------------------------- failure report
+
+
+def build_failure_report(
+    runs: list[dict[str, Any]], task_instances: list[dict[str, Any]], *, max_listed: int
+) -> dict[str, Any]:
+    """Group failed runs and failed / retrying / upstream_failed task instances by DAG."""
+    dags: dict[str, dict[str, Any]] = {}
+
+    def bucket(dag_id: str) -> dict[str, Any]:
+        return dags.setdefault(
+            dag_id, {"failed_runs": [], "failed_tasks": [], "retrying_tasks": [], "upstream_failed_tasks": []}
+        )
+
+    for run in runs:
+        bucket(run.get("dag_id", "?"))["failed_runs"].append(
+            {
+                k: v
+                for k, v in (
+                    ("dag_run_id", run.get("dag_run_id")),
+                    ("run_type", run.get("run_type")),
+                    ("ended", short_timestamp(run.get("end_date"))),
+                )
+                if v is not None
+            }
+        )
+    for ti in task_instances:
+        state = ti.get("state")
+        key = {
+            "failed": "failed_tasks",
+            "up_for_retry": "retrying_tasks",
+            "upstream_failed": "upstream_failed_tasks",
+        }
+        if state not in key:
+            continue
+        entry = {
+            "task": task_label(ti),
+            "dag_run_id": ti.get("dag_run_id"),
+            "try": attempt(ti),
+            "ended": short_timestamp(ti.get("end_date")),
+            "duration": format_duration(ti.get("duration")),
+        }
+        if state == "upstream_failed":
+            entry = {"task": entry["task"], "dag_run_id": entry["dag_run_id"]}
+        bucket(ti.get("dag_id", "?"))[key[state]].append({k: v for k, v in entry.items() if v is not None})
+
+    grouped = []
+    truncated = False
+    for dag_id, lists in dags.items():
+        item: dict[str, Any] = {"dag_id": dag_id}
+        for name, entries in lists.items():
+            if not entries:
+                continue
+            if name == "upstream_failed_tasks":
+                # Usually a consequence of the failures above: count, and name only a few.
+                item["upstream_failed_count"] = len(entries)
+                item[name] = [e["task"] for e in entries[: min(max_listed, 10)]]
+                continue
+            item[name] = entries[:max_listed]
+            if len(entries) > max_listed:
+                item[f"{name}_total"] = len(entries)
+                truncated = True
+        grouped.append(item)
+    grouped.sort(
+        key=lambda d: (
+            -(len(d.get("failed_runs", [])) + d.get("failed_tasks_total", len(d.get("failed_tasks", [])))),
+            d["dag_id"],
+        )
+    )
+
+    report: dict[str, Any] = {
+        "totals": {
+            "dags_affected": len(dags),
+            "failed_runs": sum(len(v["failed_runs"]) for v in dags.values()),
+            "failed_tasks": sum(len(v["failed_tasks"]) for v in dags.values()),
+            "retrying_tasks": sum(len(v["retrying_tasks"]) for v in dags.values()),
+            "upstream_failed_tasks": sum(len(v["upstream_failed_tasks"]) for v in dags.values()),
+        },
+        "dags": grouped,
+    }
+    if truncated:
+        report["note"] = (
+            f"Lists show at most {max_listed} entries per DAG; use list_task_instances with the DAG and "
+            "a state filter for the rest."
+        )
+    return report
+
+
+# ------------------------------------------------------ task instance detail
+
+
+def retry_hint(ti: dict[str, Any], task: dict[str, Any]) -> str:
+    """When the next attempt of an up_for_retry task can start, from its retry_delay."""
+    hint = f"attempt {ti.get('try_number')} failed"
+    max_tries = ti.get("max_tries")
+    if max_tries is not None:
+        hint += f"; {max_tries + 1 - (ti.get('try_number') or 0)} attempt(s) left"
+    delay = _timedelta_seconds(task.get("retry_delay"))
+    ended = parse_timestamp(ti.get("end_date"))
+    if delay is not None and ended is not None:
+        earliest = short_timestamp((ended + timedelta(seconds=delay)).isoformat())
+        if task.get("retry_exponential_backoff"):
+            hint += (
+                f"; retry_delay {format_duration(delay)} with exponential backoff, so not before {earliest}"
+            )
+        else:
+            hint += f"; next attempt after its retry_delay of {format_duration(delay)}, around {earliest}"
+    return hint
+
+
+def _fence(text: str) -> str:
+    marker = "~~~" if "```" in text else "```"
+    return f"{marker}\n{text}\n{marker}"
+
+
+def render_task_instance(
+    ti: dict[str, Any],
+    dependencies: list[dict[str, Any]],
+    *,
+    include_rendered: bool = True,
+    max_field_chars: int = 20_000,
+) -> str:
+    """Readable text for one task instance: state and timing, why it is waiting, rendered templates."""
+    lines = [f"# Task {ti.get('dag_id')} / {ti.get('dag_run_id')} / {task_label(ti)}"]
+
+    def row(*pairs: tuple[str, Any]) -> None:
+        shown = [f"{label}: {value}" for label, value in pairs if value not in (None, "")]
+        if shown:
+            lines.append(" | ".join(shown))
+
+    row(
+        ("state", ti.get("state") or "no_status"), ("try", attempt(ti)), ("operator", ti.get("operator_name"))
+    )
+    if ti.get("rendered_map_index"):
+        row(("map", ti["rendered_map_index"]))
+    row(
+        ("scheduled", short_timestamp(ti.get("scheduled_when"))),
+        ("queued", short_timestamp(ti.get("queued_when"))),
+    )
+    row(
+        ("started", short_timestamp(ti.get("start_date"))),
+        ("ended", short_timestamp(ti.get("end_date"))),
+        ("duration", format_duration(ti.get("duration"))),
+    )
+    pool = ti.get("pool")
+    if pool and ti.get("pool_slots", 1) != 1:
+        pool = f"{pool} ({ti['pool_slots']} slots)"
+    row(("pool", pool), ("queue", ti.get("queue")), ("priority_weight", ti.get("priority_weight")))
+    row(("executor", ti.get("executor")), ("hostname", ti.get("hostname")))
+    trigger = ti.get("trigger")
+    if isinstance(trigger, dict) and trigger.get("classpath"):
+        row(("deferred on", trigger["classpath"]), ("since", short_timestamp(trigger.get("created_date"))))
+    if ti.get("note"):
+        row(("note", ti["note"]))
+
+    if dependencies:
+        lines += ["", "## Why it is not running yet"]
+        lines += [f"- {d.get('name')}: {d.get('reason')}" for d in dependencies]
+
+    rendered = ti.get("rendered_fields") or {}
+    if include_rendered and rendered:
+        lines += ["", "## Rendered template fields"]
+        for name, value in rendered.items():
+            if value in (None, "", [], {}):
+                continue
+            text = (
+                value
+                if isinstance(value, str)
+                else json.dumps(value, ensure_ascii=False, indent=2, default=str)
+            )
+            if len(text) > max_field_chars:
+                text = text[:max_field_chars] + f"\n... ({len(text) - max_field_chars} more characters)"
+            lines += ["", f"### {name}", _fence(text)]
+    elif include_rendered:
+        lines += ["", "(no rendered template fields: the task has not been rendered yet or has none)"]
+    return "\n".join(lines)
+
+
+# -------------------------------------------------------------- DAG source
+
+
+def render_source(
+    dag_id: str,
+    content: str,
+    *,
+    version_number: int | None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
+    source_lines = content.splitlines()
+    total = len(source_lines)
+    first = max(start_line or 1, 1)
+    last = min(end_line or total, total)
+    width = len(str(last)) if last else 1
+    header = f"# Source of {dag_id}"
+    if version_number is not None:
+        header += f" (DAG version {version_number})"
+    if first > 1 or last < total:
+        header += f", lines {first}-{last} of {total}"
+    else:
+        header += f", {total} lines"
+    body = [f"{n:>{width}}  {source_lines[n - 1]}" for n in range(first, last + 1)]
+    return "\n".join([header, *body])

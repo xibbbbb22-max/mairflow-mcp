@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import timezone
 from typing import Any
 
 import httpx
@@ -9,6 +10,7 @@ import pytest
 
 from mairflow_mcp.client import AirflowClient
 from mairflow_mcp.config import AirflowConfig
+from mairflow_mcp.formatting import set_display_timezone
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -16,6 +18,14 @@ Handler = Callable[[httpx.Request], httpx.Response]
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def utc_display():
+    """create_server sets a process-wide display zone; keep tests independent of each other."""
+    set_display_timezone(timezone.utc)
+    yield
+    set_display_timezone(timezone.utc)
 
 
 class FakeAirflow:
@@ -81,6 +91,7 @@ def make_config(**overrides: Any) -> AirflowConfig:
         "base_url": "http://airflow.test",
         "username": "admin",
         "password": "secret",
+        "timezone": "UTC",
     }
     values.update(overrides)
     return AirflowConfig(**values)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off", ""}
@@ -34,10 +36,18 @@ class AirflowConfig:
     verify_ssl: bool = True
     timeout: float = 30.0
     read_only: bool = False
+    timezone: str | None = None  # IANA name; None means this computer's local time zone
 
     @property
     def has_credentials(self) -> bool:
         return bool(self.username and self.password)
+
+    @property
+    def tzinfo(self) -> tzinfo:
+        """Zone for 'today' in time arguments and for displayed timestamps."""
+        if self.timezone:
+            return ZoneInfo(self.timezone)
+        return datetime.now().astimezone().tzinfo  # type: ignore[return-value]
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> AirflowConfig:
@@ -66,6 +76,15 @@ class AirflowConfig:
         if timeout <= 0:
             raise ConfigError("AIRFLOW_TIMEOUT must be greater than 0")
 
+        timezone = (env.get("MAIRFLOW_TIMEZONE") or "").strip() or None
+        if timezone:
+            try:
+                ZoneInfo(timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ConfigError(
+                    f"MAIRFLOW_TIMEZONE must be an IANA time zone such as Asia/Shanghai, got {timezone!r}"
+                ) from exc
+
         return cls(
             base_url=base_url,
             username=username,
@@ -74,4 +93,5 @@ class AirflowConfig:
             verify_ssl=_parse_bool("AIRFLOW_VERIFY_SSL", env.get("AIRFLOW_VERIFY_SSL"), True),
             timeout=timeout,
             read_only=_parse_bool("MAIRFLOW_READ_ONLY", env.get("MAIRFLOW_READ_ONLY"), False),
+            timezone=timezone,
         )

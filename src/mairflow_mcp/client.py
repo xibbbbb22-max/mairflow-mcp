@@ -286,6 +286,10 @@ class AirflowClient:
             "GET", f"{API_PREFIX}/dags/{_seg(dag_id)}/tasks", params={"order_by": "task_id"}
         )
 
+    async def get_task(self, dag_id: str, task_id: str) -> dict[str, Any]:
+        """One task definition from the DAG's latest parsed version."""
+        return await self.request("GET", f"{API_PREFIX}/dags/{_seg(dag_id)}/tasks/{_seg(task_id)}")
+
     async def set_dag_paused(self, dag_id: str, is_paused: bool) -> dict[str, Any]:
         return await self.request(
             "PATCH",
@@ -338,6 +342,24 @@ class AirflowClient:
             f"/taskInstances/{_seg(task_id)}/logs/{try_number}",
             params={"full_content": True, "map_index": map_index},
         )
+
+    async def get_task_dependencies(
+        self, dag_id: str, dag_run_id: str, task_id: str, map_index: int = -1
+    ) -> dict[str, Any]:
+        """Why Airflow is not scheduling this task instance (empty when nothing blocks it)."""
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/dags/{_seg(dag_id)}/dagRuns/{_seg(dag_run_id)}/taskInstances/{_seg(task_id)}/dependencies",
+            params={"map_index": map_index},
+        )
+
+    async def get_dag_source(self, dag_id: str, version_number: int | None = None) -> dict[str, Any]:
+        return await self.request(
+            "GET", f"{API_PREFIX}/dagSources/{_seg(dag_id)}", params={"version_number": version_number}
+        )
+
+    async def list_pools(self, *, limit: int) -> Page:
+        return await self.paginate(f"{API_PREFIX}/pools", "pools", limit=limit)
 
     async def clear_task_instances(self, dag_id: str, body: dict[str, Any]) -> dict[str, Any]:
         return await self.request("POST", f"{API_PREFIX}/dags/{_seg(dag_id)}/clearTaskInstances", json=body)

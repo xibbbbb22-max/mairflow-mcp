@@ -18,12 +18,16 @@
 | `list_dags` | 只读 | 列出 DAG，可按 dag_id 模糊匹配、标签、是否暂停、最近一次运行状态过滤 |
 | `get_dag` | 只读 | 单个 DAG 的详细信息（调度、参数、负责人、文件位置、文档等） |
 | `list_dag_tasks` | 只读 | DAG 当前上线版本（最新解析版本）中定义的全部任务：算子、下游依赖、非默认配置（重试、资源池、触发规则、超时），不需要有运行记录；可按任务名过滤 |
-| `list_dag_runs` | 只读 | 列出 DAG 运行记录，默认按最新排序；`dag_id` 传 `~` 可查看所有 DAG 的运行 |
+| `get_failure_report` | 只读 | **早上巡检，一次调用**：某个时间段内（默认今天）所有 DAG 中当前仍处于失败、等待重试、上游失败的运行和任务，按 DAG 分组、最严重的排前面；已经重跑成功的不算 |
+| `list_dag_runs` | 只读 | 列出 DAG 运行记录，默认按最新排序；`dag_id` 传 `~` 可查看所有 DAG 的运行；`since` / `until` 按运行的到期或触发时间筛选 |
 | `get_dag_run_summary` | 只读 | **一次调用看清一次运行**：自动选中当前运行（没有运行中的就选最近一次），读取全部任务实例，返回进度、各状态数量，以及正在运行（含已运行时长）、失败、重试、等待中的任务 |
 | `get_dag_run` | 只读 | 单次运行的详情（conf、数据区间、DAG 版本等） |
-| `list_task_instances` | 只读 | 某次运行中各任务的状态、重试次数、耗时、算子 |
+| `list_task_instances` | 只读 | 任务实例列表：某次运行的，某个 DAG 所有运行的（`dag_run_id` 默认 `~`），或所有 DAG 的（`dag_id` 传 `~`）；可按状态、任务名、时间段筛选 |
+| `get_task_instance` | 只读 | 单个任务实例详情：状态、尝试次数、耗时、资源池/队列/机器，**渲染后的模板字段**（实际执行的 SQL、命令，分区日期已填好）；任务还没跑时给出**卡住的原因**（资源池满、上游未完成、等待重试及下次重试时间等） |
 | `get_task_logs` | 只读 | 任务日志（默认最近一次尝试，返回末尾 N 行），可用 `contains` 只看包含关键词的日志条目（如 `error`），带堆栈的条目整条保留 |
 | `list_import_errors` | 只读 | 解析失败的 DAG 文件及其堆栈（排查"DAG 不见了"） |
+| `get_dag_source` | 只读 | DAG 源码，带行号（与报错堆栈中的行号对应），可只看指定行范围 |
+| `list_pools` | 只读 | 资源池的槽位占用，标出已满的池（大量任务排队时排查） |
 | `trigger_dag_run` | 写 | 触发一次新的 DAG 运行，可传 `conf` |
 | `pause_dag` / `unpause_dag` | 写 | 暂停 / 恢复 DAG |
 | `clear_task_instances` | 写 | 清除任务实例让 scheduler 重跑（即 UI 里的 Clear）。**默认 dry run**，只返回会被清除的任务 |
@@ -66,6 +70,7 @@ uv run mairflow-mcp --help
 | `AIRFLOW_TIMEOUT` | 否 | `30` | 请求超时（秒） |
 | `MAIRFLOW_READ_ONLY` | 否 | `false` | 设为 `true` 时只注册只读工具 |
 | `MAIRFLOW_MCP_TOKEN` | HTTP 模式必填 | | 客户端连接 HTTP 服务用的令牌，可用逗号分隔多个 |
+| `MAIRFLOW_TIMEZONE` | 否 | 本机时区 | 时间参数中"今天""昨天"、日期的解释时区，以及返回时间的显示时区，如 `Asia/Shanghai`。Airflow 内部是 UTC，返回的时间都带时区偏移 |
 | `MAIRFLOW_ALLOWED_HOSTS` | 否 | | 通过反向代理访问时使用的域名，逗号分隔（同 `--allowed-host`） |
 
 ### 认证说明
@@ -232,7 +237,7 @@ uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp \
 - 所有 MCP 请求都必须带 `Authorization: Bearer <令牌>`，否则返回 401。不设置 `MAIRFLOW_MCP_TOKEN` 时服务拒绝启动（确实不需要认证时可加 `--no-auth`）
 - `MAIRFLOW_MCP_TOKEN` 可以用逗号分隔多个令牌，比如每人一个；删掉某个令牌并重启服务即可撤销
 - 默认是无状态模式：每个请求直接返回普通 JSON，不保持会话、不使用流式长连接，所以经过会缓冲或掐断长连接的网关也没问题，服务重启也不影响已连接的客户端。需要 SSE 流式响应和会话时加 `--stateful`
-- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.4.0`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.4.0`
+- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.5.0`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.5.0`
 
 ### 2. 让域名访问到服务
 
@@ -363,6 +368,9 @@ claude mcp add --transport http mai-airflow http://airflow.example.com/mcp \
 
 可以直接用自然语言提问，例如：
 
+- "今天有哪些任务失败了？"（`get_failure_report`，一次调用覆盖所有 DAG）
+- "`load_orders` 为什么一直在排队？"（`get_task_instance` 给出原因，必要时配合 `list_pools`）
+- "`load_orders` 昨天实际跑的 SQL 是什么？"（`get_task_instance` 的渲染后模板字段）
 - "看看 `hive_dw_daily` 当前运行的任务情况"（一次 `get_dag_run_summary` 调用即可，任务再多也不需要反复查询）
 - "列出所有带 `prod` 标签、最近一次运行失败的 DAG"
 - "`etl_daily` 昨天那次运行为什么失败？把出错任务的日志贴出来"

@@ -1,6 +1,6 @@
 [project]
 name = "mairflow-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "MCP server for Apache Airflow 3.x (REST API v2)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,6 +14,7 @@ dependencies = [
     "mcp>=2.3,<3",
     "httpx>=0.27,<1",
     "pydantic>=2.12",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.scripts]
