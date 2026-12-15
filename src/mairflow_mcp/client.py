@@ -280,6 +280,12 @@ class AirflowClient:
     async def get_dag_details(self, dag_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/dags/{_seg(dag_id)}/details")
 
+    async def list_tasks(self, dag_id: str) -> dict[str, Any]:
+        """Tasks of the DAG's latest parsed version (not paginated by Airflow)."""
+        return await self.request(
+            "GET", f"{API_PREFIX}/dags/{_seg(dag_id)}/tasks", params={"order_by": "task_id"}
+        )
+
     async def set_dag_paused(self, dag_id: str, is_paused: bool) -> dict[str, Any]:
         return await self.request(
             "PATCH",

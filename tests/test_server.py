@@ -18,6 +18,7 @@ READ_TOOLS = {
     "get_health",
     "list_dags",
     "get_dag",
+    "list_dag_tasks",
     "list_dag_runs",
     "get_dag_run",
     "get_dag_run_summary",
@@ -454,3 +455,86 @@ async def test_task_instances_are_compact(fake_airflow: FakeAirflow, server) -> 
             "try": "2/4",
         }
     ]
+
+
+def task_def(task_id: str, operator: str = "HiveOperator", **extra) -> dict:
+    base = {
+        "task_id": task_id,
+        "task_display_name": task_id,
+        "operator_name": operator,
+        "trigger_rule": "all_success",
+        "retries": 0.0,
+        "pool": "default_pool",
+        "depends_on_past": False,
+        "execution_timeout": None,
+        "is_mapped": False,
+        "downstream_task_ids": [],
+    }
+    return {**base, **extra}
+
+
+async def test_list_dag_tasks(fake_airflow: FakeAirflow, server) -> None:
+    fake_airflow.add(
+        "GET",
+        "/api/v2/dags/etl/details",
+        {
+            "dag_id": "etl",
+            "last_parsed_time": "2026-01-02T01:00:00.123456Z",
+            "latest_dag_version": {
+                "id": "x",
+                "version_number": 7,
+                "created_at": "2026-01-01T10:00:00.5Z",
+                "bundle_version": None,
+            },
+        },
+    )
+    fake_airflow.add(
+        "GET",
+        "/api/v2/dags/etl/tasks",
+        {
+            "total_entries": 3,
+            "tasks": [
+                task_def("extract_orders", downstream_task_ids=["load_orders"], retries=2.0),
+                task_def(
+                    "load_orders",
+                    downstream_task_ids=["report"],
+                    pool="hive_pool",
+                    execution_timeout={"__type": "TimeDelta", "days": 0, "seconds": 3600, "microseconds": 0},
+                ),
+                task_def("report", "@task", trigger_rule="all_done", is_mapped=True),
+            ],
+        },
+    )
+    async with Client(server) as mcp:
+        full = await mcp.call_tool("list_dag_tasks", {"dag_id": "etl"})
+        filtered = await mcp.call_tool(
+            "list_dag_tasks", {"dag_id": "etl", "task_id_contains": "ORDERS", "with_dependencies": False}
+        )
+
+    assert full.structured_content == {
+        "dag_id": "etl",
+        "deployed_version": {"version_number": 7, "created_at": "2026-01-01T10:00:00Z"},
+        "last_parsed_time": "2026-01-02T01:00:00Z",
+        "total_tasks": 3,
+        "operator_counts": {"HiveOperator": 2, "@task": 1},
+        "tasks": [
+            {
+                "task_id": "extract_orders",
+                "operator": "HiveOperator",
+                "downstream": ["load_orders"],
+                "retries": 2,
+            },
+            {
+                "task_id": "load_orders",
+                "operator": "HiveOperator",
+                "downstream": ["report"],
+                "pool": "hive_pool",
+                "execution_timeout": "1h00m00s",
+            },
+            {"task_id": "report", "operator": "@task", "mapped": True, "trigger_rule": "all_done"},
+        ],
+    }
+    assert filtered.structured_content["matching_tasks"] == 2
+    assert filtered.structured_content["total_tasks"] == 3
+    assert [t["task_id"] for t in filtered.structured_content["tasks"]] == ["extract_orders", "load_orders"]
+    assert all("downstream" not in t for t in filtered.structured_content["tasks"])

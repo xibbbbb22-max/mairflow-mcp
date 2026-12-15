@@ -109,6 +109,35 @@ def compact_dag_run(run: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _timedelta_seconds(value: Any) -> float | None:
+    if isinstance(value, dict) and "seconds" in value:
+        return value.get("days", 0) * 86400 + value["seconds"] + value.get("microseconds", 0) / 1e6
+    return None
+
+
+def compact_task(task: dict[str, Any], *, with_dependencies: bool = True) -> dict[str, Any]:
+    """A task definition, keeping only settings that differ from Airflow's defaults."""
+    out: dict[str, Any] = {"task_id": task.get("task_id"), "operator": task.get("operator_name")}
+    if task.get("task_display_name") not in (None, task.get("task_id")):
+        out["display_name"] = task["task_display_name"]
+    if task.get("is_mapped"):
+        out["mapped"] = True
+    if with_dependencies and task.get("downstream_task_ids"):
+        out["downstream"] = sorted(task["downstream_task_ids"])
+    if task.get("trigger_rule") not in (None, "all_success"):
+        out["trigger_rule"] = task["trigger_rule"]
+    if task.get("retries"):
+        out["retries"] = int(task["retries"])
+    if task.get("pool") not in (None, "default_pool"):
+        out["pool"] = task["pool"]
+    if task.get("depends_on_past"):
+        out["depends_on_past"] = True
+    timeout = _timedelta_seconds(task.get("execution_timeout"))
+    if timeout:
+        out["execution_timeout"] = format_duration(timeout)
+    return out
+
+
 def compact_task_instance(ti: dict[str, Any]) -> dict[str, Any]:
     out = pick(ti, TASK_INSTANCE_FIELDS)
     if out.get("map_index") == -1:

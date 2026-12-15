@@ -14,10 +14,12 @@ from .config import AirflowConfig
 from .formatting import (
     compact_dag,
     compact_dag_run,
+    compact_task,
     compact_task_instance,
     format_duration,
     parse_timestamp,
     render_log,
+    short_timestamp,
     summarize_task_instances,
 )
 
@@ -56,6 +58,8 @@ Typical flows:
 - "How is DAG X doing / what is running now": call get_dag_run_summary(dag_id) once. It picks the
   current run itself and covers every task instance; do not page through list_task_instances for this.
 - Find DAGs: list_dags (filter by dag_id_pattern, tags, paused), then get_dag for details.
+- Which tasks a DAG has (as deployed, including ones that never ran) and how they depend on
+  each other: list_dag_tasks.
 - Debug a failure: get_dag_run_summary (or list_dag_runs(dag_id, state=["failed"])) ->
   list_task_instances(dag_id, dag_run_id, state=["failed", "upstream_failed"]) -> get_task_logs.
 - Listings return next_offset when more items exist; pass it as offset to continue.
@@ -116,6 +120,49 @@ def create_server(config: AirflowConfig, client: AirflowClient | None = None) ->
     async def get_dag(dag_id: DagId) -> dict[str, Any]:
         """Full details of one DAG: schedule, params, owners, tags, file location, doc_md, concurrency."""
         return await airflow.get_dag_details(dag_id)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def list_dag_tasks(
+        dag_id: DagId,
+        task_id_contains: Annotated[
+            str | None, Field(description="Only tasks whose id contains this text (case-insensitive)")
+        ] = None,
+        with_dependencies: Annotated[
+            bool, Field(description="Include each task's downstream task ids")
+        ] = True,
+    ) -> dict[str, Any]:
+        """Tasks defined in the DAG as currently deployed (its latest parsed version): operator,
+        downstream dependencies and non-default settings (retries, pool, trigger rule, timeout).
+
+        Needs no DAG run and includes tasks that have never run, unlike list_task_instances.
+        """
+        details = await airflow.get_dag_details(dag_id)
+        data = await airflow.list_tasks(dag_id)
+        tasks = data.get("tasks") or []
+        operators: dict[str, int] = {}
+        for task in tasks:
+            name = task.get("operator_name") or "?"
+            operators[name] = operators.get(name, 0) + 1
+        if task_id_contains:
+            needle = task_id_contains.casefold()
+            tasks = [t for t in tasks if needle in (t.get("task_id") or "").casefold()]
+
+        version = details.get("latest_dag_version") or {}
+        result: dict[str, Any] = {
+            "dag_id": dag_id,
+            "deployed_version": {
+                k: short_timestamp(version.get(k)) if k == "created_at" else version.get(k)
+                for k in ("version_number", "created_at", "bundle_version")
+                if version.get(k) is not None
+            },
+            "last_parsed_time": short_timestamp(details.get("last_parsed_time")),
+            "total_tasks": data.get("total_entries", len(data.get("tasks") or [])),
+            "operator_counts": dict(sorted(operators.items(), key=lambda kv: -kv[1])),
+        }
+        if task_id_contains:
+            result["matching_tasks"] = len(tasks)
+        result["tasks"] = [compact_task(t, with_dependencies=with_dependencies) for t in tasks]
+        return {k: v for k, v in result.items() if v not in (None, {})}
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_dag_runs(

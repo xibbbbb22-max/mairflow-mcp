@@ -17,6 +17,7 @@
 | `get_health` | 只读 | Airflow 版本，以及元数据库、scheduler、triggerer、dag processor 的健康状态 |
 | `list_dags` | 只读 | 列出 DAG，可按 dag_id 模糊匹配、标签、是否暂停、最近一次运行状态过滤 |
 | `get_dag` | 只读 | 单个 DAG 的详细信息（调度、参数、负责人、文件位置、文档等） |
+| `list_dag_tasks` | 只读 | DAG 当前上线版本（最新解析版本）中定义的全部任务：算子、下游依赖、非默认配置（重试、资源池、触发规则、超时），不需要有运行记录；可按任务名过滤 |
 | `list_dag_runs` | 只读 | 列出 DAG 运行记录，默认按最新排序；`dag_id` 传 `~` 可查看所有 DAG 的运行 |
 | `get_dag_run_summary` | 只读 | **一次调用看清一次运行**：自动选中当前运行（没有运行中的就选最近一次），读取全部任务实例，返回进度、各状态数量，以及正在运行（含已运行时长）、失败、重试、等待中的任务 |
 | `get_dag_run` | 只读 | 单次运行的详情（conf、数据区间、DAG 版本等） |
@@ -231,7 +232,7 @@ uvx --from git+https://github.com/xibbbbb22-max/mairflow-mcp mairflow-mcp \
 - 所有 MCP 请求都必须带 `Authorization: Bearer <令牌>`，否则返回 401。不设置 `MAIRFLOW_MCP_TOKEN` 时服务拒绝启动（确实不需要认证时可加 `--no-auth`）
 - `MAIRFLOW_MCP_TOKEN` 可以用逗号分隔多个令牌，比如每人一个；删掉某个令牌并重启服务即可撤销
 - 默认是无状态模式：每个请求直接返回普通 JSON，不保持会话、不使用流式长连接，所以经过会缓冲或掐断长连接的网关也没问题，服务重启也不影响已连接的客户端。需要 SSE 流式响应和会话时加 `--stateful`
-- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.3.2`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.3.2`
+- 上面的地址跟随 `main` 分支，服务重启时会拉取最新代码。想固定版本，在 GitHub 上为某次提交创建标签（Releases → Draft a new release，比如 `v0.4.0`），然后把地址改成 `git+https://github.com/xibbbbb22-max/mairflow-mcp@v0.4.0`
 
 ### 2. 让域名访问到服务
 
